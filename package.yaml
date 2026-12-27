@@ -1,0 +1,30 @@
+name: openai-responses-client
+version: 0.1.0.0
+license: MIT
+github: black-belt-badger/openai-responses-client
+synopsis: HTTPS client for creating OpenAI text responses
+dependencies:
+  - base >= 4.20 && < 5
+ghc-options: -Wall -Werror
+library:
+  source-dirs: src
+  dependencies:
+    - openai-responses-api
+    - bytestring
+    - aeson
+    - http-client
+    - http-client-tls
+    - http-types
+tests:
+  openai-responses-client-spec:
+    main: Spec.hs
+    source-dirs: test
+    dependencies:
+      - openai-responses-client
+      - hspec
+      - aeson
+      - http-types
+      - bytestring
+      - QuickCheck
+    build-tools:
+      - hspec-discover:hspec-discover
