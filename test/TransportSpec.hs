@@ -18,6 +18,9 @@ spec = describe "POST /v1/responses over a loopback socket" $ do
     runFixture status200 successBody `shouldReturn` Right (TextResponse "resp_local" ["first", "second"])
   it "preserves a rate-limit status" $
     runFixture status429 "{}" `shouldReturn` Left (HttpError 429)
+  it "retains HTTP status, server error and request ID on a detailed call" $
+    runWith createDetailed status429 "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"try later\"}}"
+      `shouldReturn` Left (ApiError 429 (Just "req_fixture") (Just (ServiceError (Just "rate_limit_exceeded") "try later")))
   it "reports malformed JSON in a successful HTTP response" $ do
     result <- runFixture status200 "{"
     result `shouldSatisfy` isDecodeError
@@ -26,14 +29,17 @@ spec = describe "POST /v1/responses over a loopback socket" $ do
     isDecodeError _ = False
 
 runFixture :: Status -> LBS.ByteString -> IO (Either ClientError TextResponse)
-runFixture status body = testWithApplication (pure app) $ \port -> do
+runFixture = runWith createResponse
+
+runWith :: (Client -> TextRequest -> IO a) -> Status -> LBS.ByteString -> IO a
+runWith send status body = testWithApplication (pure app) $ \port -> do
   destinations <- newIORef []
   let redirect req = do
         modifyIORef' destinations ((HTTP.host req, HTTP.secure req) :)
         pure req { HTTP.secure = False, HTTP.host = "127.0.0.1", HTTP.port = port }
       settings = HTTP.managerSetProxy HTTP.noProxy HTTP.defaultManagerSettings
   manager <- HTTP.newManager settings { HTTP.managerModifyRequest = redirect }
-  result <- createResponse (newClientWithManager manager "fixture-key") (TextRequest "fixture-model" "hello")
+  result <- send (newClientWithManager manager "fixture-key") (TextRequest "fixture-model" "hello")
   seen <- reverse <$> readIORef destinations
   take 1 seen `shouldBe` [("api.openai.com", True)]
   pure result
@@ -47,7 +53,7 @@ runFixture status body = testWithApplication (pure app) $ \port -> do
             , lookup hContentType (Wai.requestHeaders req) == Just "application/json"
             , decode payload == Just (object ["model" .= String "fixture-model", "input" .= String "hello"])
             ]
-      respond $ if valid then Wai.responseLBS status [(hContentType,"application/json")] body
+      respond $ if valid then Wai.responseLBS status [(hContentType,"application/json"), ("x-request-id","req_fixture")] body
                          else Wai.responseLBS status400 [] "unexpected request"
 
 successBody :: LBS.ByteString
