@@ -26,5 +26,9 @@ tests:
       - http-types
       - bytestring
       - QuickCheck
+      - openai-responses-api
+      - http-client
+      - wai
+      - warp
     build-tools:
       - hspec-discover:hspec-discover

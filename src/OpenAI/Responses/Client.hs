@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OpenAI.Responses.Client
-  ( Client, newClient, createResponse, ClientError(..), decodeResponse ) where
+  ( Client, newClient, newClientWithManager, createResponse, ClientError(..), decodeResponse ) where
 
 import Control.Exception (try)
 import Data.Aeson (eitherDecode, encode)
@@ -14,7 +14,11 @@ import OpenAI.Responses.API
 data Client = Client Manager ByteString
 
 newClient :: ByteString -> IO Client
-newClient key = Client <$> newManager tlsManagerSettings <*> pure key
+newClient key = newClientWithManager <$> newManager tlsManagerSettings <*> pure key
+
+-- | Reuse a caller-owned HTTP manager (for example, a shared TLS pool).
+newClientWithManager :: Manager -> ByteString -> Client
+newClientWithManager = Client
 
 data ClientError = TransportError | HttpError Int | InvalidResponse String
   deriving (Eq, Show)
