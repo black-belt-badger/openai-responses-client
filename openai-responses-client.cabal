@@ -1,0 +1,57 @@
+cabal-version: 1.12
+
+-- This file has been generated from package.yaml by hpack version 0.39.6.
+--
+-- see: https://github.com/sol/hpack
+
+name:           openai-responses-client
+version:        0.1.0.0
+synopsis:       HTTPS client for creating OpenAI text responses
+homepage:       https://github.com/black-belt-badger/openai-responses-client#readme
+bug-reports:    https://github.com/black-belt-badger/openai-responses-client/issues
+license:        MIT
+license-file:   LICENSE
+build-type:     Simple
+
+source-repository head
+  type: git
+  location: https://github.com/black-belt-badger/openai-responses-client
+
+library
+  exposed-modules:
+      OpenAI.Responses.Client
+  other-modules:
+      Paths_openai_responses_client
+  hs-source-dirs:
+      src
+  ghc-options: -Wall -Werror
+  build-depends:
+      aeson
+    , base >=4.20 && <5
+    , bytestring
+    , http-client
+    , http-client-tls
+    , http-types
+    , openai-responses-api
+  default-language: Haskell2010
+
+test-suite openai-responses-client-spec
+  type: exitcode-stdio-1.0
+  main-is: Spec.hs
+  other-modules:
+      ClientSpec
+      Paths_openai_responses_client
+  hs-source-dirs:
+      test
+  ghc-options: -Wall -Werror
+  build-tool-depends:
+      hspec-discover:hspec-discover
+  build-depends:
+      QuickCheck
+    , aeson
+    , base >=4.20 && <5
+    , bytestring
+    , hspec
+    , http-types
+    , openai-responses-client
+  default-language: Haskell2010
