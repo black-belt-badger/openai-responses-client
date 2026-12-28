@@ -17,7 +17,7 @@ import Network.Wai.Handler.Warp (testWithApplication)
 import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 import OpenAI.Responses.Client
-import OpenAI.Responses.Stream (StreamError(Interrupted), StreamEvent(TextDelta))
+import OpenAI.Responses.Stream (StreamError(Interrupted), StreamEvent(FunctionCallArgumentsDelta, OtherEvent, TextDelta))
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -43,6 +43,13 @@ legacySpec = describe "POST /v1/responses over a loopback socket" $ do
     it "delivers the delta before the peer sends the completed response" $
       runStreamWithTail completedFrame `shouldReturn`
         ([TextDelta "part"], Right (Response "resp_local" Completed []))
+    it "routes multipart, repeated and unknown frames through the public callback" $ do
+      let frame = "data: {\"type\":\"response.function_call_arguments.delta\",\n"
+               <> "data: \"item_id\":\"item_fn\",\"output_index\":1,\"sequence_number\":2,\"delta\":\"{}\"}\n\n"
+          unknown = "data: {\"type\":\"response.future.event\",\"sequence_number\":3}\n\n"
+          tool = FunctionCallArgumentsDelta (R.mkResponseFunctionCallArgumentsDeltaEvent "item_fn" 1 2 "{}")
+      runStreamWithTail (frame <> frame <> unknown <> completedFrame) `shouldReturn`
+        ([TextDelta "part", tool, tool, OtherEvent "response.future.event"], Right (Response "resp_local" Completed []))
     it "returns Interrupted on EOF after delivering the delta" $
       runStreamWithTail mempty `shouldReturn`
         ([TextDelta "part"], Left (StreamFailure Interrupted))

@@ -1,10 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 module StreamSpec (spec) where
 
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
 import qualified Data.Text.Encoding as T
+import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 import OpenAI.Responses.Stream
 import Test.Hspec
@@ -30,13 +32,59 @@ spec = do
     run ["data: {\"type\":\"response.refusal.delta\",\"delta\":\"declined\"}\n\n",
          "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"status\":\"failed\",\"output\":[]}}\n\n"]
       `shouldReturn` ([RefusalDelta "declined"], Right (Response "r" (Failed Nothing) []))
+  it "delivers multipart text and tool fragments in order even at every byte boundary" $ do
+    let frames = delta <> multipartToolTranscript <> delta <> completed
+    run (chunks (repeat 1) frames) `shouldReturn`
+      ([TextDelta "żółć", FunctionCallArgumentsDelta functionPart, CustomToolCallInputDelta customPart,
+        FunctionCallArgumentsDelta functionTail, MCPCallArgumentsDelta mcpPart, TextDelta "żółć"],
+       Right (Response "r" Completed []))
+  it "delivers duplicate delta frames as received before the first terminal event" $
+    run [functionFrame <> functionFrame <> completed <> completed <> functionFrame] `shouldReturn`
+      ([FunctionCallArgumentsDelta functionPart, FunctionCallArgumentsDelta functionPart],
+       Right (Response "r" Completed []))
+  it "reports unknown events by type and continues until a real terminal event" $
+    run [unknownFrame <> functionFrame <> completed] `shouldReturn`
+      ([OtherEvent "response.future.done", FunctionCallArgumentsDelta functionPart],
+       Right (Response "r" Completed []))
+  it "keeps an unknown event and an interrupted tool fragment provisional at EOF" $
+    run [unknownFrame <> functionFrame] `shouldReturn`
+      ([OtherEvent "response.future.done", FunctionCallArgumentsDelta functionPart], Left Interrupted)
+  it "rejects malformed known tool deltas instead of reporting them as unknown" $
+    forM_ ["response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
+           "response.mcp_call_arguments.delta"] $ \kind -> do
+      (events, result) <- run ["data: {\"type\":\"" <> kind <> "\",\"delta\":\"part\"}\n\n" <> completed]
+      events `shouldBe` []
+      result `shouldSatisfy` isInvalidEvent
   it "rejects malformed JSON" $ do
     (_, result) <- run ["data: {\n\n"]
-    result `shouldSatisfy` (\r -> case r of Left (InvalidEvent _) -> True; _ -> False)
+    result `shouldSatisfy` isInvalidEvent
+  where
+    isInvalidEvent (Left (InvalidEvent _)) = True
+    isInvalidEvent _ = False
 
-delta, transcript :: ByteString
+delta, transcript, completed :: ByteString
 delta = T.encodeUtf8 "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"żółć\"}\r\n\r\n"
-transcript = ": comment\n\n" <> delta <> "data: {\"type\":\"response.completed\",\ndata: \"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
+transcript = ": comment\n\n" <> delta <> completed
+completed = "data: {\"type\":\"response.completed\",\ndata: \"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
+
+functionPart, functionTail :: R.ResponseFunctionCallArgumentsDeltaEvent
+functionPart = R.mkResponseFunctionCallArgumentsDeltaEvent "item_fn" 0 10 "{\"city\":"
+functionTail = R.mkResponseFunctionCallArgumentsDeltaEvent "item_fn" 0 12 "\"Łódź\"}"
+
+customPart :: R.ResponseCustomToolCallInputDeltaEvent
+customPart = R.mkResponseCustomToolCallInputDeltaEvent 11 1 "item_custom" "first line\n"
+
+mcpPart :: R.ResponseMCPCallArgumentsDeltaEvent
+mcpPart = R.mkResponseMCPCallArgumentsDeltaEvent 2 "item_mcp" "{}" 13
+
+functionFrame, unknownFrame, multipartToolTranscript :: ByteString
+functionFrame = "data: {\"type\":\"response.function_call_arguments.delta\",\r\n"
+  <> "data: \"item_id\":\"item_fn\",\"output_index\":0,\"sequence_number\":10,\"delta\":\"{\\\"city\\\":\"}\r\n\r\n"
+unknownFrame = "data: {\"type\":\"response.future.done\",\"response\":{\"id\":\"ignored\",\"status\":\"completed\",\"output\":[]}}\n\n"
+multipartToolTranscript = functionFrame
+  <> "data: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"item_custom\",\"output_index\":1,\"sequence_number\":11,\"delta\":\"first line\\n\"}\n\n"
+  <> T.encodeUtf8 "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_fn\",\"output_index\":0,\"sequence_number\":12,\"delta\":\"\\\"Łódź\\\"}\"}\n\n"
+  <> "data: {\"type\":\"response.mcp_call_arguments.delta\",\"item_id\":\"item_mcp\",\"output_index\":2,\"sequence_number\":13,\"delta\":\"{}\"}\n\n"
 
 chunks :: [Int] -> ByteString -> [ByteString]
 chunks (n:ns) bytes | not (BS.null bytes) = let (x,xs) = BS.splitAt n bytes in x : chunks ns xs

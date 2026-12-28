@@ -9,14 +9,23 @@ import qualified Data.Attoparsec.ByteString as A
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
+import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 
-data StreamEvent = TextDelta Text | RefusalDelta Text | OtherEvent Text deriving (Eq, Show)
+data StreamEvent
+  = TextDelta Text
+  | RefusalDelta Text
+  | FunctionCallArgumentsDelta R.ResponseFunctionCallArgumentsDeltaEvent
+  | CustomToolCallInputDelta R.ResponseCustomToolCallInputDeltaEvent
+  | MCPCallArgumentsDelta R.ResponseMCPCallArgumentsDeltaEvent
+  | OtherEvent Text
+  deriving (Eq, Show)
 data StreamError = Interrupted | InvalidEvent String | ServiceEvent ServiceError deriving (Eq, Show)
 
 data Frame = End Response | Notice StreamEvent | ErrorFrame ServiceError
 
 -- | Pull bytes until a terminal Responses event. Deltas are provisional.
+-- Callbacks follow wire order, including repeated frames.
 -- The reader returns an empty chunk at EOF, as http-client's BodyReader does.
 readEventStream :: IO ByteString -> (StreamEvent -> IO ()) -> IO (Either StreamError Response)
 readEventStream readChunk emit = loop [] BS.empty
@@ -57,4 +66,10 @@ readEventStream readChunk emit = loop [] BS.empty
         "error" -> ErrorFrame <$> parseJSON (Object o)
         "response.output_text.delta" -> Notice . TextDelta <$> o .: "delta"
         "response.refusal.delta" -> Notice . RefusalDelta <$> o .: "delta"
+        "response.function_call_arguments.delta" ->
+          Notice . FunctionCallArgumentsDelta <$> parseJSON (Object o)
+        "response.custom_tool_call_input.delta" ->
+          Notice . CustomToolCallInputDelta <$> parseJSON (Object o)
+        "response.mcp_call_arguments.delta" ->
+          Notice . MCPCallArgumentsDelta <$> parseJSON (Object o)
         _ -> pure (Notice (OtherEvent kind))

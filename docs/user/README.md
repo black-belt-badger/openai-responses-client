@@ -22,3 +22,15 @@ feature opt-in header. List calls fetch one page, so check the returned
 `has_more` field before sending the last ID as the next cursor.
 The executor handles JSON responses. Use the existing `streamResponse` call
 for its incremental SSE interface.
+
+### Streaming tool deltas
+
+The `streamResponse` callback can receive `FunctionCallArgumentsDelta`,
+`CustomToolCallInputDelta`, and `MCPCallArgumentsDelta`. Each wraps the
+corresponding Responses API event, with its item ID, output index, sequence
+number and fragment. Accumulate fragments for the same item if the caller
+needs the full payload.
+
+The callback receives frames in wire order, including repeated frames.
+Unknown event types arrive as `OtherEvent` with the type name. A delta or
+unknown event is provisional until the call returns a terminal response.
