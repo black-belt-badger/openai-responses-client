@@ -31,6 +31,7 @@ library
     , attoparsec
     , base >=4.20 && <5
     , bytestring
+    , case-insensitive
     , http-client
     , http-client-tls
     , http-types

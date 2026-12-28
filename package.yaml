@@ -13,6 +13,7 @@ library:
     - bytestring
     - aeson
     - http-client
+    - case-insensitive
     - http-client-tls
     - http-types
     - attoparsec

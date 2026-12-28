@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OpenAI.Responses.Client
   ( Client, newClient, newClientWithManager, createResponse, createDetailed
+  , executeResponseRequest
   , streamResponse, ClientError(..), decodeResponse ) where
 
 import Control.Exception (catch)
@@ -8,10 +9,15 @@ import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Text.Encoding as TE
+import qualified Data.CaseInsensitive as CI
 import Network.HTTP.Client
 import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Types (methodGet, methodPost, methodDelete, urlEncode)
 import Network.HTTP.Types.Status (Status, statusCode, statusIsSuccessful)
+import qualified OpenAI.Responses.HTTP as Responses
 import OpenAI.Responses.API
 import OpenAI.Responses.Stream
 
@@ -29,10 +35,15 @@ data ClientError = TransportError | HttpError Int | InvalidResponse String
 
 requestFor :: ToJSON a => ByteString -> a -> IO Request
 requestFor key payload = do
-  base <- parseRequest "https://api.openai.com/v1/responses"
+  base <- baseRequest key
   pure base { method = "POST"
-            , requestHeaders = [("Authorization", "Bearer " <> key), ("Content-Type", "application/json")]
-            , requestBody = RequestBodyLBS (encode payload)
+            , requestHeaders = requestHeaders base ++ [("Content-Type", "application/json")]
+            , requestBody = RequestBodyLBS (encode payload) }
+
+baseRequest :: ByteString -> IO Request
+baseRequest key = do
+  base <- parseRequest "https://api.openai.com/v1/responses"
+  pure base { requestHeaders = [("Authorization", "Bearer " <> key)]
             , checkResponse = \_ _ -> pure ()
             , redirectCount = 0 }
 
@@ -60,6 +71,43 @@ createDetailed (Client manager key) payload = protect $ do
   pure $ if statusIsSuccessful (responseStatus res)
     then either (Left . InvalidResponse) Right (eitherDecode (responseBody res))
     else Left (serviceError res (responseBody res))
+
+-- | Execute any stable or opt-in beta Responses operation in JSON mode.
+-- Retrieve and create requests with streaming enabled need an SSE caller.
+executeResponseRequest :: FromJSON result
+                       => Client -> Responses.Request result event -> IO (Either ClientError result)
+executeResponseRequest (Client manager key) operation
+  | expectsStream = pure (Left (InvalidResponse "Expected a JSON Responses operation"))
+  | otherwise = protect $ do
+      base <- baseRequest key
+      let extraHeaders = [(CI.mk (TE.encodeUtf8 name), TE.encodeUtf8 value) | (name, value) <- Responses.headers parts]
+          jsonHeaders = [("Content-Type", "application/json") | Just _ <- [payload]]
+          request = setQueryString (concatMap queryValues (Responses.query parts)) base
+            { method = case Responses.method parts of
+                Responses.GET -> methodGet
+                Responses.POST -> methodPost
+                Responses.DELETE -> methodDelete
+            , path = BS.intercalate "/" ("/v1" : map encodeSegment (Responses.pathSegments parts))
+            , requestHeaders = ("Accept", "application/json") : jsonHeaders ++ extraHeaders ++ requestHeaders base
+            , requestBody = maybe (RequestBodyBS BS.empty) (RequestBodyLBS . encode) payload
+            }
+      res <- httpLbs request manager
+      pure $ if statusIsSuccessful (responseStatus res)
+        then either (Left . InvalidResponse) Right (eitherDecode (responseBody res))
+        else Left (serviceError res (responseBody res))
+  where
+    parts = Responses.requestParts operation
+    payload = Responses.body parts
+    expectsStream = Responses.Scalar "stream" "true" `elem` Responses.query parts
+      || case payload of
+        Just (Object fields) -> KM.lookup "stream" fields == Just (Bool True)
+        _ -> False
+    encodeSegment "." = "%2E"
+    encodeSegment ".." = "%2E%2E"
+    encodeSegment segment = urlEncode True (TE.encodeUtf8 segment)
+    queryValues (Responses.Scalar name value) = [(TE.encodeUtf8 name, Just (TE.encodeUtf8 value))]
+    queryValues (Responses.ArrayParam name values) =
+      [(TE.encodeUtf8 name, Just (TE.encodeUtf8 value)) | value <- values]
 
 streamResponse :: ToJSON a => Client -> a -> (StreamEvent -> IO ()) -> IO (Either ClientError OpenAI.Responses.API.Response)
 streamResponse (Client manager key) payload emit = case toJSON payload of
