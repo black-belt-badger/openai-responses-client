@@ -3,12 +3,13 @@ module TransportSpec (spec) where
 
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Monad (void)
-import Data.Aeson (FromJSON, decode, object, toJSON, (.=), Value(String))
+import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String))
 import Data.ByteString (ByteString)
 import Data.Aeson.Types (Pair)
 import Data.ByteString.Builder (Builder)
 import qualified Data.ByteString.Lazy as LBS
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.Text (Text)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Types
 import qualified Network.Wai as Wai
@@ -24,6 +25,7 @@ spec :: Spec
 spec = do
   legacySpec
   httpMatrixSpec
+  httpSequenceSpec
 
 legacySpec :: Spec
 legacySpec = describe "POST /v1/responses over a loopback socket" $ do
@@ -204,22 +206,139 @@ runOperation :: FromJSON result
              => R.Request result event -> Method -> ByteString -> Query -> Maybe ByteString
              -> LBS.ByteString -> Status -> LBS.ByteString -> IO (Either ClientError result)
 runOperation request verb route query betaHeader sent status reply =
-  withLoopbackClient app (\client -> executeResponseRequest client request)
+  withOperations [OperationStep verb route query betaHeader sent status reply] $ \client ->
+    executeResponseRequest client request
+
+data OperationStep = OperationStep Method ByteString Query (Maybe ByteString)
+                                   LBS.ByteString Status LBS.ByteString
+
+withOperations :: [OperationStep] -> (Client -> IO a) -> IO a
+withOperations steps send = do
+  requests <- newIORef 0
+  let app req respond = do
+        index <- atomicModifyIORef' requests (\n -> (n + 1, n))
+        payload <- Wai.strictRequestBody req
+        respond $ case drop index steps of
+          OperationStep verb route query betaHeader sent status reply : _
+            | matches req payload verb route query betaHeader sent ->
+                Wai.responseLBS status [(hContentType, "application/json"), ("x-request-id", "req_matrix")] reply
+          _ -> Wai.responseLBS status400 [] "unexpected operation request"
+  result <- withLoopbackClient app send
+  readIORef requests `shouldReturn` length steps
+  pure result
   where
-    app req respond = do
-      payload <- Wai.strictRequestBody req
-      let headers = Wai.requestHeaders req
-          contentType = if LBS.null sent then Nothing else Just "application/json"
-          validBody = if LBS.null sent then LBS.null payload else (decode payload :: Maybe Value) == decode sent
-          valid = and
-            [ Wai.requestMethod req == verb, Wai.rawPathInfo req == route, Wai.queryString req == query
-            , lookup hAuthorization headers == Just "Bearer fixture-key"
-            , lookup hAccept headers == Just "application/json"
-            , lookup hContentType headers == contentType
-            , lookup "OpenAI-Beta" headers == betaHeader, validBody ]
-      respond $ if valid
-        then Wai.responseLBS status [(hContentType, "application/json"), ("x-request-id", "req_matrix")] reply
-        else Wai.responseLBS status400 [] "unexpected operation request"
+    matches req payload verb route query betaHeader sent = and
+      [ Wai.requestMethod req == verb, Wai.rawPathInfo req == route, Wai.queryString req == query
+      , lookup hAuthorization headers == Just "Bearer fixture-key"
+      , lookup hAccept headers == Just "application/json"
+      , lookup hContentType headers == contentType
+      , lookup "OpenAI-Beta" headers == betaHeader, validBody ]
+      where
+        headers = Wai.requestHeaders req
+        contentType = if LBS.null sent then Nothing else Just "application/json"
+        validBody = if LBS.null sent then LBS.null payload else (decode payload :: Maybe Value) == decode sent
+
+httpSequenceSpec :: Spec
+httpSequenceSpec = describe "typed Responses HTTP sequences over loopback" $ do
+  it "follows stable input cursors to a nonempty final page" $
+    checkTraversal [] Nothing
+      (R.ListInputs "resp/a? b")
+      (\page -> (R.responseItemListHasMore page, R.responseItemListLastId page, toJSON (R.responseItemListData page)))
+  it "follows beta input cursors and retains the opt-in on every page" $
+    checkTraversal betaQuery betaHeader
+      (R.BetaListInputs R.MultiAgentV1 "resp/a? b")
+      (\page -> (R.betaResponseItemListHasMore page, R.betaResponseItemListLastId page, toJSON (R.betaResponseItemListData page)))
+  it "creates, retrieves, cancels and deletes a stable response by its returned ID" $
+    checkLifecycle [] Nothing (R.Create (R.textCreate "m" "hi"))
+      (\rid -> R.Retrieve rid R.retrieveDefaults) R.Cancel R.Delete
+      (\response -> (R.responseId response, statusValue (R.responseStatus response)))
+  it "preserves the beta opt-in across the full cancellation and deletion sequence" $
+    checkLifecycle betaQuery betaHeader (R.BetaCreate R.MultiAgentV1 betaCreate)
+      (\rid -> R.BetaRetrieve R.MultiAgentV1 rid R.retrieveDefaults)
+      (R.BetaCancel R.MultiAgentV1) (R.BetaDelete R.MultiAgentV1)
+      (\response -> (R.betaResponseId response, statusValue (R.betaResponseStatus response)))
+  where
+    betaQuery = [("beta", Just "true")]
+    betaHeader = Just "responses_multi_agent=v1"
+    betaCreate = R.mkBetaCreateResponse
+      { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
+
+checkTraversal :: FromJSON page
+               => Query -> Maybe ByteString -> (R.ListOptions -> R.Request page event)
+               -> (page -> (Bool, Text, Value)) -> Expectation
+checkTraversal query betaHeader request project = do
+  size <- maybe (fail "invalid pagination fixture size") pure (R.pageSize 1)
+  let options = R.listDefaults { R.limit = R.Present size, R.order = R.Present R.Ascending }
+      step cursor itemId more =
+        OperationStep methodGet "/v1/responses/resp%2Fa%3F%20b/input_items"
+          (query ++ [("limit", Just "1"), ("order", Just "asc")] ++ cursor)
+          betaHeader "" status200 (pageFixture itemId more)
+      steps = [ step [] "item+ /?" True
+              , step [("after", Just "item+ /?")] "item&two" True
+              , step [("after", Just "item&two")] "final" False ]
+      fetchPages client opts = do
+        result <- executeResponseRequest client (request opts) >>= requireSuccess
+        let (more, cursor, items) = project result
+        rest <- if more
+          then fetchPages client opts { R.after = R.Present cursor }
+          else pure []
+        pure ((more, cursor, items) : rest)
+  withOperations steps (\client -> fetchPages client options) `shouldReturn`
+    [(True, "item+ /?", itemFixture "item+ /?"), (True, "item&two", itemFixture "item&two"),
+     (False, "final", itemFixture "final")]
+
+checkLifecycle :: (FromJSON response, Show response)
+               => Query -> Maybe ByteString -> R.Request response createEvent
+               -> (Text -> R.Request response retrieveEvent) -> (Text -> R.Request response cancelEvent)
+               -> (Text -> R.Request R.DeletedResponse deleteEvent)
+               -> (response -> (Text, Value)) -> Expectation
+checkLifecycle query betaHeader create retrieve cancel delete project =
+  withOperations steps $ \client -> do
+    created <- executeResponseRequest client create >>= requireSuccess
+    let (rid, initial) = project created
+    (rid, initial) `shouldBe` ("resp/a? b", String "queued")
+    let expectState operation state = do
+          response <- executeResponseRequest client operation >>= requireSuccess
+          project response `shouldBe` (rid, String state)
+    expectState (retrieve rid) "in_progress"
+    cancelled <- executeResponseRequest client (cancel rid) >>= requireSuccess
+    project cancelled `shouldBe` (rid, String "cancelled")
+    expectState (retrieve rid) "cancelled"
+    deleted <- executeResponseRequest client (delete rid) >>= requireSuccess
+    (R.deletedResponseId deleted, R.deletedResponseDeleted deleted) `shouldBe` (rid, True)
+    missing <- executeResponseRequest client (retrieve rid)
+    case missing of
+      Left err -> err `shouldBe` ApiError 404 (Just "req_matrix")
+        (Just (ServiceError (Just "response_not_found") "gone"))
+      Right response -> expectationFailure ("retrieved deleted response: " ++ show response)
+  where
+    resource = "/v1/responses/resp%2Fa%3F%20b"
+    step verb route sent status reply = OperationStep verb route query betaHeader sent status reply
+    steps =
+      [ step methodPost "/v1/responses" "{\"model\":\"m\",\"input\":\"hi\"}" status200 (responseFixture "queued")
+      , step methodGet resource "" status200 (responseFixture "in_progress")
+      , step methodPost (resource <> "/cancel") "" status200 (responseFixture "cancelled")
+      , step methodGet resource "" status200 (responseFixture "cancelled")
+      , step methodDelete resource "" status200 "{\"object\":\"response.deleted\",\"id\":\"resp/a? b\",\"deleted\":true}"
+      , step methodGet resource "" status404 "{\"error\":{\"code\":\"response_not_found\",\"message\":\"gone\"}}"
+      ]
+
+statusValue :: ToJSON a => R.Optional a -> Value
+statusValue (R.Present status) = toJSON status
+statusValue R.Omitted = toJSON (Nothing :: Maybe Bool)
+
+requireSuccess :: Either ClientError a -> IO a
+requireSuccess = either (fail . show) pure
+
+itemFixture :: Text -> Value
+itemFixture itemId = toJSON
+  [object ["type" .= String "message", "id" .= itemId, "role" .= String "user",
+           "content" .= [object ["type" .= String "input_text", "text" .= String "hi"]]]]
+
+pageFixture :: Text -> Bool -> LBS.ByteString
+pageFixture itemId more = encode $ object
+  ["object" .= String "list", "first_id" .= itemId, "last_id" .= itemId,
+   "has_more" .= more, "data" .= itemFixture itemId]
 
 responseFixture :: LBS.ByteString -> LBS.ByteString
 responseFixture status =
