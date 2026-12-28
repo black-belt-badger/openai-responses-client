@@ -34,3 +34,16 @@ needs the full payload.
 The callback receives frames in wire order, including repeated frames.
 Unknown event types arrive as `OtherEvent` with the type name. A delta or
 unknown event is provisional until the call returns a terminal response.
+
+### Cancel or resume a stream
+
+Cancelling the thread running an SSE call closes its in-flight HTTP response.
+Use the separate Responses cancel operation to request cancellation of a
+background response on the server.
+
+For an existing response ID, call `retrieveResponseStream` with
+`R.retrieveDefaults { R.startingAfter = R.Present lastSequence }` to request
+events strictly after a known checkpoint. The client sets `stream=true` on
+the GET. Typed tool deltas carry their sequence number. The caller supplies
+the response ID and checkpoint and decides when to resume. EOF before a
+terminal event still returns `StreamFailure Interrupted`.

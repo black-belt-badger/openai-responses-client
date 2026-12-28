@@ -1,10 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 module TransportSpec (spec) where
 
-import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
+import Control.Concurrent (forkFinally, killThread)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
+import Control.Exception (AsyncException(ThreadKilled), bracket, fromException)
 import Control.Monad (void)
 import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String))
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.Aeson.Types (Pair)
 import Data.ByteString.Builder (Builder)
 import qualified Data.ByteString.Lazy as LBS
@@ -26,6 +29,7 @@ spec = do
   legacySpec
   httpMatrixSpec
   httpSequenceSpec
+  sseContinuationSpec
 
 legacySpec :: Spec
 legacySpec = describe "POST /v1/responses over a loopback socket" $ do
@@ -362,3 +366,105 @@ compactFixture =
   "{\"object\":\"response.compaction\",\"id\":\"cmp_local\",\"safety_identifier\":null,\"output\":[],\"created_at\":1,"
   <> "\"usage\":{\"input_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},"
   <> "\"output_tokens\":1,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":4}}"
+
+sseContinuationSpec :: Spec
+sseContinuationSpec = describe "SSE cancellation and resume over loopback" $ do
+  it "propagates caller cancellation and closes an in-flight SSE connection" $ do
+    callback <- newEmptyMVar
+    disconnected <- newEmptyMVar
+    finished <- newEmptyMVar
+    requests <- newIORef (0 :: Int)
+    let app req respond = do
+          modifyIORef' requests (+ 1)
+          valid <- isStreamCreate req
+          respond $ if valid then Wai.responseRaw (peer disconnected) unexpectedStreamRequest
+                             else unexpectedStreamRequest
+        consume client = streamResponse client (TextRequest "fixture-model" "hello")
+          (\item -> void (tryPutMVar callback item))
+    withLoopbackClient app $ \client ->
+      bracket (forkFinally (consume client) (void . tryPutMVar finished)) killThread $ \worker -> do
+        await "first SSE delta" callback `shouldReturn` TextDelta "part"
+        killThread worker
+        result <- await "cancelled stream to exit" finished
+        case result of
+          Left exception -> fromException exception `shouldBe` Just ThreadKilled
+          Right value -> expectationFailure ("cancelled stream returned: " ++ show value)
+        await "peer to observe connection close" disconnected `shouldReturn` True
+    readIORef requests `shouldReturn` 1
+  it "resumes with GET strictly after the last observed sequence" $
+    checkResume resumeCompletion (Right (Response "resp/resume" Completed []))
+  it "reports interruption when the resumed stream also ends before a terminal event" $
+    checkResume mempty (Left (StreamFailure Interrupted))
+  where
+    peer disconnected readPeer send = do
+      void $ send ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+         <> "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\",\"sequence_number\":7}\n\n")
+      -- Keep the response open. EOF here comes from the client closing its socket.
+      extra <- readPeer
+      void (tryPutMVar disconnected (BS.null extra))
+
+resumeCompletion :: Builder
+resumeCompletion =
+  "data: {\"type\":\"response.completed\",\"sequence_number\":9,"
+  <> "\"response\":{\"id\":\"resp/resume\",\"status\":\"completed\",\"output\":[]}}\n\n"
+
+await :: String -> MVar a -> IO a
+await label signal = do
+  result <- timeout 5000000 (takeMVar signal)
+  maybe (fail ("timed out waiting for " ++ label)) pure result
+
+checkResume :: Builder -> Either ClientError Response -> Expectation
+checkResume ending expected = do
+  requests <- newIORef []
+  initialEvents <- newIORef []
+  resumedEvents <- newIORef []
+  let first = FunctionCallArgumentsDelta (R.mkResponseFunctionCallArgumentsDeltaEvent "item_fn" 0 7 "{")
+      next = FunctionCallArgumentsDelta (R.mkResponseFunctionCallArgumentsDeltaEvent "item_fn" 0 8 "}")
+      app req respond = do
+        let actual = (Wai.requestMethod req, Wai.rawPathInfo req, Wai.queryString req)
+        modifyIORef' requests (actual :)
+        case actual of
+          (verb, _, _) | verb == methodPost -> do
+            valid <- isStreamCreate req
+            respond $ if valid then eventStream firstFrame else unexpectedStreamRequest
+          _ -> do
+            payload <- Wai.strictRequestBody req
+            let headers = Wai.requestHeaders req
+                valid = actual == resumeRequest && LBS.null payload
+                  && lookup hAuthorization headers == Just "Bearer fixture-key"
+                  && lookup hAccept headers == Just "text/event-stream"
+                  && lookup "Last-Event-ID" headers == Nothing
+            respond $ if valid then eventStream (nextFrame <> ending) else unexpectedStreamRequest
+  withLoopbackClient app $ \client -> do
+    streamResponse client (TextRequest "fixture-model" "hello") (\event -> modifyIORef' initialEvents (event :))
+      `shouldReturn` Left (StreamFailure Interrupted)
+    events <- readIORef initialEvents
+    events `shouldBe` [first]
+    cursor <- case events of
+      [FunctionCallArgumentsDelta event] -> pure (R.responseFunctionCallArgumentsDeltaEventSequenceNumber event)
+      _ -> fail "expected one typed tool delta with a checkpoint"
+    let opts = R.retrieveDefaults { R.startingAfter = R.Present cursor, R.includeObfuscation = R.Present False }
+    retrieveResponseStream client "resp/resume" opts (\event -> modifyIORef' resumedEvents (event :))
+      `shouldReturn` expected
+    readIORef resumedEvents `shouldReturn` [next]
+  (reverse <$> readIORef requests) `shouldReturn` [(methodPost, "/v1/responses", []), resumeRequest]
+  where
+    resumeRequest = (methodGet, "/v1/responses/resp%2Fresume",
+      [("stream", Just "true"), ("starting_after", Just "7"), ("include_obfuscation", Just "false")])
+    eventStream frames = Wai.responseStream status200 [(hContentType, "text/event-stream")] $ \write flush ->
+      write frames >> flush
+    firstFrame = "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_fn\","
+              <> "\"output_index\":0,\"sequence_number\":7,\"delta\":\"{\"}\n\n"
+    nextFrame = "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item_fn\","
+             <> "\"output_index\":0,\"sequence_number\":8,\"delta\":\"}\"}\n\n"
+
+isStreamCreate :: Wai.Request -> IO Bool
+isStreamCreate req = do
+  payload <- Wai.strictRequestBody req
+  pure $ Wai.requestMethod req == methodPost && Wai.rawPathInfo req == "/v1/responses"
+    && null (Wai.queryString req)
+    && lookup hAuthorization (Wai.requestHeaders req) == Just "Bearer fixture-key"
+    && decode payload == Just (object ["model" .= String "fixture-model", "input" .= String "hello", "stream" .= True])
+
+unexpectedStreamRequest :: Wai.Response
+unexpectedStreamRequest = Wai.responseLBS status400 [] "unexpected streaming request"
