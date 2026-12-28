@@ -5,3 +5,41 @@ Before editing for a GitHub issue, use its Development section or `gh issue deve
 ## Local verification
 
 Edit package.yaml and regenerate the Cabal file with Stack. Run `stack test` and `bash .agents/commands/check-patch.sh`. Name Hspec modules *Spec.hs and export spec. Tests run offline after dependencies have been installed.
+
+## Verify streaming over a local connection
+
+Run the public streaming caller and its interruption controls with:
+
+```sh
+stack test --test-arguments='--match streamResponse'
+```
+
+[TransportSpec](test/TransportSpec.hs) calls `streamResponse` with
+`TextRequest "fixture-model" "hello"` and a synthetic bearer token. A Warp
+loopback peer checks the POST path, headers and JSON body, including
+`"stream": true`. It flushes `TextDelta "part"` and waits for acknowledgement
+from the caller's callback before sending a completion event for
+`resp_local`. The caller must receive the delta exactly once before the
+peer can send that event.
+
+The same fixture ends the HTTP body immediately after the delta or partway
+through the completion frame. Both cases must deliver exactly one
+provisional delta and return `Left (StreamFailure Interrupted)`. A missing
+callback acknowledgement makes the peer send an invalid event, so a client
+that buffers callbacks until EOF fails the test.
+
+## Record review and integration evidence
+
+Follow the [working agreement](.agents/workflow-v1.md) and
+[reviewer brief](.agents/agents/haskell-reviewer.md). Record the base and head,
+the API revision from both `stack.yaml` and `stack.yaml.lock`, and the commands,
+results and coverage limits. For the client milestone, preserve separate
+contract and failure-behavior verdicts for the same pinned client revision.
+
+Use one ordinary client change for independent reconstruction from its
+GitHub issue, PR diff and CI logs. Link the evidence and summarize any
+private reports. Before an authorized merge, record the combined tree and
+recheck the base and head. After integration, verify the landed revision
+and push CI, then update the dated handoff with the remaining evidence and
+its owner. Track downstream acceptance, publication and hosted service
+verification separately.
