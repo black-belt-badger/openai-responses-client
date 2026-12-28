@@ -4,7 +4,7 @@ module TransportSpec (spec) where
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException)
-import Control.Monad (void)
+import Control.Monad (forM_, void)
 import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -30,6 +30,7 @@ spec = do
   httpMatrixSpec
   httpSequenceSpec
   sseContinuationSpec
+  transportRecoverySpec
 
 legacySpec :: Spec
 legacySpec = describe "POST /v1/responses over a loopback socket" $ do
@@ -112,12 +113,15 @@ runLoopback extraFields response send =
                          else Wai.responseLBS status400 [] "unexpected request"
 
 withLoopbackClient :: Wai.Application -> (Client -> IO a) -> IO a
-withLoopbackClient app send = testWithApplication (pure app) $ \port -> do
+withLoopbackClient = withLoopbackSettings HTTP.defaultManagerSettings
+
+withLoopbackSettings :: HTTP.ManagerSettings -> Wai.Application -> (Client -> IO a) -> IO a
+withLoopbackSettings baseSettings app send = testWithApplication (pure app) $ \port -> do
   destinations <- newIORef []
   let redirect req = do
         modifyIORef' destinations ((HTTP.host req, HTTP.secure req) :)
         pure req { HTTP.secure = False, HTTP.host = "127.0.0.1", HTTP.port = port }
-      settings = HTTP.managerSetProxy HTTP.noProxy HTTP.defaultManagerSettings
+      settings = HTTP.managerSetProxy HTTP.noProxy baseSettings
   manager <- HTTP.newManager settings { HTTP.managerModifyRequest = redirect }
   result <- send (newClientWithManager manager "fixture-key")
   seen <- reverse <$> readIORef destinations
@@ -468,3 +472,126 @@ isStreamCreate req = do
 
 unexpectedStreamRequest :: Wai.Response
 unexpectedStreamRequest = Wai.responseLBS status400 [] "unexpected streaming request"
+
+transportRecoverySpec :: Spec
+transportRecoverySpec = describe "HTTP transport failures over loopback" $ do
+  forM_ createCalls $ \(label, send) ->
+    it ("does not replay " ++ label ++ " after the peer consumes it on a reused connection") $
+      checkCreateNotReplayed send
+  it "returns a rate limit without retrying a create, even with Retry-After" $ do
+    requests <- newIORef (0 :: Int)
+    let app req respond = do
+          _ <- Wai.strictRequestBody req
+          modifyIORef' requests (+ 1)
+          respond (Wai.responseLBS status429 [(hRetryAfter, "1"), ("x-request-id", "req_limited")]
+            "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"try later\"}}")
+    withLoopbackClient app $ \client ->
+      createDetailed client textRequest `shouldReturn`
+        Left (ApiError 429 (Just "req_limited") (Just (ServiceError (Just "rate_limit_exceeded") "try later")))
+    readIORef requests `shouldReturn` 1
+  it "times out waiting for response headers, closes the connection and lets the next call succeed" $
+    checkStalledConnection "" $ \client ->
+      createDetailed client textRequest `shouldReturn` Left TransportError
+  it "times out on a stalled JSON body and releases the connection" $
+    checkStalledConnection "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: application/json\r\n\r\n{" $ \client ->
+      createDetailed client textRequest `shouldReturn` Left TransportError
+  it "times out after a provisional SSE delta, closes the connection and returns no completion" $ do
+    events <- newIORef []
+    checkStalledConnection (sseHeaders <> provisionalFrame) $ \client ->
+      streamResponse client textRequest (\event -> modifyIORef' events (event :))
+        `shouldReturn` Left TransportError
+    readIORef events `shouldReturn` [TextDelta "part"]
+  it "fails after a mid-body disconnect and uses a fresh connection for the next explicit call" $ do
+    requests <- newIORef []
+    events <- newIORef []
+    let app req respond = do
+          _ <- Wai.strictRequestBody req
+          index <- atomicModifyIORef' requests (\seen -> (Wai.remoteHost req : seen, length seen))
+          respond $ if index == 0 then Wai.responseRaw truncated unexpectedStreamRequest
+                                   else Wai.responseLBS status200 [] successBody
+        truncated _ writePeer = writePeer $
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1024\r\n\r\n" <> provisionalFrame
+    withLoopbackClient app $ \client -> do
+      streamResponse client textRequest (\event -> modifyIORef' events (event :))
+        `shouldReturn` Left TransportError
+      readIORef events `shouldReturn` [TextDelta "part"]
+      createResponse client textRequest `shouldReturn` Right (TextResponse "resp_local" ["first", "second"])
+    seen <- readIORef requests
+    case seen of
+      [fresh, closed] -> fresh `shouldSatisfy` (/= closed)
+      other -> expectationFailure ("expected exactly two explicit requests, got " ++ show other)
+  it "closes an unfinished HTTP body after receiving a complete SSE terminal event" $
+    checkStalledConnection (sseHeaders <> terminalFrame) $ \client ->
+      streamResponse client textRequest (\_ -> expectationFailure "unexpected provisional event")
+        `shouldReturn` Right (Response "resp_local" Completed [])
+
+textRequest :: TextRequest
+textRequest = TextRequest "fixture-model" "hello"
+
+createCalls :: [(String, Client -> IO (Either ClientError ()))]
+createCalls =
+  [ ("legacy create", \client -> fmap void (createResponse client textRequest))
+  , ("detailed create", \client -> fmap void (createDetailed client textRequest))
+  , ("typed stable create", \client -> fmap void (executeResponseRequest client (R.Create (R.textCreate "fixture-model" "hello"))))
+  , ("typed beta create", \client -> fmap void (executeResponseRequest client (R.BetaCreate R.Beta betaCreate)))
+  , ("SSE create", \client -> fmap void (streamResponse client textRequest (\_ -> pure ())))
+  ]
+  where
+    betaCreate = R.mkBetaCreateResponse
+      { R.betaCreateResponseModel = R.Present "fixture-model"
+      , R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hello") }
+
+checkCreateNotReplayed :: (Client -> IO (Either ClientError ())) -> Expectation
+checkCreateNotReplayed send = do
+  requests <- newIORef []
+  let app req respond = do
+        payload <- Wai.strictRequestBody req
+        let actual = (Wai.remoteHost req, Wai.requestMethod req, Wai.rawPathInfo req, payload)
+        index <- atomicModifyIORef' requests (\seen -> (actual : seen, length seen))
+        respond $ case index of
+          1 -> Wai.responseRaw (\_ _ -> pure ()) unexpectedStreamRequest
+          _ -> Wai.responseLBS status200 [(hContentType, "application/json")] successBody
+      -- Opt into every library retry to expose pooled replay deterministically.
+      settings = HTTP.defaultManagerSettings { HTTP.managerRetryableException = const True }
+  result <- timeout 5000000 $ withLoopbackSettings settings app $ \client -> do
+    createResponse client textRequest `shouldReturn` Right (TextResponse "resp_local" ["first", "second"])
+    send client `shouldReturn` Left TransportError
+    createResponse client textRequest `shouldReturn` Right (TextResponse "resp_local" ["first", "second"])
+  result `shouldBe` Just ()
+  seen <- reverse <$> readIORef requests
+  case seen of
+    [(warm, _, _, _), (failed, verb, route, body), (fresh, _, _, _)] -> do
+      failed `shouldBe` warm
+      fresh `shouldSatisfy` (/= failed)
+      (verb, route) `shouldBe` (methodPost, "/v1/responses")
+      (decode body :: Maybe Value) `shouldSatisfy` maybe False (const True)
+    other -> expectationFailure ("expected exactly three requests including the two explicit controls, got " ++ show other)
+
+checkStalledConnection :: ByteString -> (Client -> Expectation) -> Expectation
+checkStalledConnection prefix firstCall = do
+  disconnected <- newEmptyMVar
+  requests <- newIORef []
+  let app req respond = do
+        _ <- Wai.strictRequestBody req
+        index <- atomicModifyIORef' requests (\seen -> (Wai.remoteHost req : seen, length seen))
+        respond $ if index == 0
+          then Wai.responseRaw (peer disconnected) unexpectedStreamRequest
+          else Wai.responseLBS status200 [(hContentType, "application/json")] successBody
+      peer signal readPeer writePeer = do
+        if BS.null prefix then pure () else writePeer prefix
+        readPeer >>= void . tryPutMVar signal . BS.null
+      settings = HTTP.defaultManagerSettings { HTTP.managerResponseTimeout = HTTP.responseTimeoutMicro 250000 }
+  result <- timeout 5000000 $ withLoopbackSettings settings app $ \client -> do
+    firstCall client
+    await "closed timed-out or completed body" disconnected `shouldReturn` True
+    createResponse client textRequest `shouldReturn` Right (TextResponse "resp_local" ["first", "second"])
+  result `shouldBe` Just ()
+  seen <- readIORef requests
+  case seen of
+    [fresh, closed] -> fresh `shouldSatisfy` (/= closed)
+    other -> expectationFailure ("expected one failed or completed request and one explicit follow-up, got " ++ show other)
+
+sseHeaders, provisionalFrame, terminalFrame :: ByteString
+sseHeaders = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+provisionalFrame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n"
+terminalFrame = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_local\",\"status\":\"completed\",\"output\":[]}}\n\n"

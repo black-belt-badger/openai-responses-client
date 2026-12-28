@@ -69,3 +69,22 @@ A server rejection arrives as `R.ServerError` on the event stream.
 without a close frame reports an interruption or a transport error. A
 disconnect can leave acceptance of the last command uncertain, so the
 client leaves recovery to the caller.
+
+## HTTP timeouts, retries and cleanup
+
+The HTTP manager controls the response timeout. The same setting bounds
+individual response-body reads, including SSE waits between chunks. The
+default is 30 seconds. Set `managerResponseTimeout` on a manager passed to
+`newClientWithManager` to change this or disable it. Time spent in the caller's
+SSE callback is outside the read timeout. HTTP timeouts and broken HTTP
+connections return `TransportError`, which carries no credentials.
+
+The client disables the HTTP manager's automatic replay for mutations,
+including JSON and SSE creates, even when a pooled connection fails.
+GET retains the manager's retry policy. Rate-limit responses return to the
+caller without an application retry. A failed create can have been accepted
+by the server, so reconcile its outcome before sending another create.
+
+Response resources are released on completion, read failure or caller
+cancellation. SSE stops after the first terminal event and releases the HTTP
+response even if the peer keeps its body open.

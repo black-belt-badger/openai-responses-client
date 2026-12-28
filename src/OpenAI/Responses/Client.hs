@@ -4,7 +4,7 @@ module OpenAI.Responses.Client
   , executeResponseRequest
   , streamResponse, retrieveResponseStream, ClientError(..), decodeResponse ) where
 
-import Control.Exception (catch)
+import Control.Exception (catch, throwIO)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
@@ -15,6 +15,7 @@ import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import qualified Data.CaseInsensitive as CI
 import Network.HTTP.Client
+import qualified Network.HTTP.Client.Internal as HTTP
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (methodGet, methodPost, methodDelete, urlEncode)
 import Network.HTTP.Types.Status (Status, statusCode, statusIsSuccessful)
@@ -22,6 +23,7 @@ import OpenAI.Responses (Optional(Present))
 import qualified OpenAI.Responses.HTTP as Responses
 import OpenAI.Responses.API
 import OpenAI.Responses.Stream
+import System.Timeout (timeout)
 
 data Client = Client Manager ByteString
 
@@ -58,8 +60,8 @@ protect action = catch action unavailable
 createResponse :: Client -> TextRequest -> IO (Either ClientError TextResponse)
 createResponse (Client manager key) payload = protect $ do
   req <- requestFor key payload
-  res <- httpLbs req manager
-  pure (decodeResponse (responseStatus res) (responseBody res))
+  withClientResponse manager req $ \res readChunk ->
+    decodeResponse (responseStatus res) . LBS.fromChunks <$> brConsume readChunk
 
 decodeResponse :: Status -> LBS.ByteString -> Either ClientError TextResponse
 decodeResponse status body
@@ -69,10 +71,7 @@ decodeResponse status body
 createDetailed :: ToJSON a => Client -> a -> IO (Either ClientError OpenAI.Responses.API.Response)
 createDetailed (Client manager key) payload = protect $ do
   req <- requestFor key payload
-  res <- httpLbs req manager
-  pure $ if statusIsSuccessful (responseStatus res)
-    then either (Left . InvalidResponse) Right (eitherDecode (responseBody res))
-    else Left (serviceError res (responseBody res))
+  readDetailedResponse manager req
 
 -- | Execute any stable or opt-in beta Responses operation in JSON mode.
 -- Retrieve and create requests with streaming enabled need an SSE caller.
@@ -82,10 +81,7 @@ executeResponseRequest (Client manager key) operation
   | expectsStream = pure (Left (InvalidResponse "Expected a JSON Responses operation"))
   | otherwise = protect $ do
       request <- typedRequest key "application/json" parts
-      res <- httpLbs request manager
-      pure $ if statusIsSuccessful (responseStatus res)
-        then either (Left . InvalidResponse) Right (eitherDecode (responseBody res))
-        else Left (serviceError res (responseBody res))
+      readDetailedResponse manager request
   where
     parts = Responses.requestParts operation
     payload = Responses.body parts
@@ -134,14 +130,38 @@ retrieveResponseStream (Client manager key) rid options emit = protect $ do
   req <- typedRequest key "text/event-stream" (Responses.requestParts request)
   readResponseStream manager req emit
 
+readDetailedResponse :: FromJSON result => Manager -> Request -> IO (Either ClientError result)
+readDetailedResponse manager req = withClientResponse manager req $ \res readChunk -> do
+  body <- LBS.fromChunks <$> brConsume readChunk
+  pure $ if statusIsSuccessful (responseStatus res)
+    then either (Left . InvalidResponse) Right (eitherDecode body)
+    else Left (serviceError res body)
+
 readResponseStream :: Manager -> Request -> (StreamEvent -> IO ())
                    -> IO (Either ClientError OpenAI.Responses.API.Response)
-readResponseStream manager req emit = withResponse req manager $ \res ->
+readResponseStream manager req emit = withClientResponse manager req $ \res readChunk ->
   if statusIsSuccessful (responseStatus res)
-    then either (Left . StreamFailure) Right <$> readEventStream (brRead (responseBody res)) emit
+    then either (Left . StreamFailure) Right <$> readEventStream readChunk emit
     else do
-      body <- LBS.fromChunks <$> brConsume (responseBody res)
+      body <- LBS.fromChunks <$> brConsume readChunk
       pure (Left (serviceError res body))
+
+withClientResponse :: Manager -> Request -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO a) -> IO a
+withClientResponse manager req use = withResponse req requestManager $ \res ->
+  use res (readWithTimeout (brRead (responseBody res)))
+  where
+    -- http-client can replay a write after losing the response on a reused
+    -- connection. Keep the existing pool and hooks, but disable that retry.
+    requestManager
+      | method req == methodGet = manager
+      | otherwise = manager { HTTP.mRetryableException = const False }
+    readWithTimeout readChunk = case HTTP.mResponseTimeout manager of
+      HTTP.ResponseTimeoutNone -> readChunk
+      HTTP.ResponseTimeoutMicro micros -> boundedRead micros readChunk
+      HTTP.ResponseTimeoutDefault -> boundedRead 30000000 readChunk
+    boundedRead micros readChunk = do
+      chunk <- timeout micros readChunk
+      maybe (throwIO (HttpExceptionRequest req ResponseTimeout)) pure chunk
 
 serviceError :: Network.HTTP.Client.Response body -> LBS.ByteString -> ClientError
 serviceError res body = ApiError (statusCode (responseStatus res))
