@@ -47,3 +47,25 @@ events strictly after a known checkpoint. The client sets `stream=true` on
 the GET. Typed tool deltas carry their sequence number. The caller supplies
 the response ID and checkpoint and decides when to resume. EOF before a
 terminal event still returns `StreamFailure Interrupted`.
+
+## Responses WebSocket sessions
+
+Use `OpenAI.Responses.WebSocket.withResponsesWebSocket` with an API key to
+open a TLS session at `wss://api.openai.com/v1/responses`. Send an
+`R.ClientCreate` with `sendResponseEvent` and read typed server events with
+`receiveResponseEvent`. Keep one reader per connection and route
+`R.ServerStream` events by `R.socketStreamId`. Apply
+`R.terminal (R.asStreamEvent (R.socketPayload event))` to distinguish a
+terminal result from a provisional event.
+
+When a completed response contains a function call, build the next
+`response.create` with `R.socketContinueFunction`, the prior response, the
+call, and the function's output. Set the lane and any per-turn options
+before sending the command over the same connection. The function result
+carries the call ID, and the create carries the previous response ID.
+
+A server rejection arrives as `R.ServerError` on the event stream.
+`SocketClosed` carries a peer close code and reason. A connection that ends
+without a close frame reports an interruption or a transport error. A
+disconnect can leave acceptance of the last command uncertain, so the
+client leaves recovery to the caller.
