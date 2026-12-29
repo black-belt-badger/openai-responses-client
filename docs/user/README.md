@@ -119,13 +119,24 @@ Response resources are released on completion, read failure or caller
 cancellation. SSE stops after the first terminal event and releases the HTTP
 response even if the peer keeps its body open.
 
-The client attempts response release once. If an operation already returned a
-service, decode or stream error, the caller receives that error. A synchronous
-exception from the close hook is discarded as secondary. A caller that needs
-that diagnostic can record it in its own manager hook. Cancellation delivered
-during release of a returned result still propagates. After success, an HTTP
-exception from release produces `TransportError`. Other hook exceptions
-propagate to the caller. A cleanup failure never triggers another request.
+The client attempts release once. An established service, decode or stream
+failure takes precedence over a secondary close-hook error. For SSE, the same
+rule preserves the server's failed or incomplete response and a terminal
+service-error event, including stable and beta outcomes carried in `Right`.
+The caller receives the original terminal payload. After a successful JSON
+call or a completed SSE terminal, an HTTP exception from cleanup produces
+`TransportError` and other hook exceptions propagate. A hook can record its
+own diagnostic before throwing. Cleanup never replays the request.
+
+If you cancel a worker while it is releasing a returned result, use
+`ThreadKilled` or a custom exception registered under `SomeAsyncException`
+with `asyncExceptionToException` and `asyncExceptionFromException`. These
+exceptions propagate during interruptible cleanup. The exception type
+determines precedence. A plain custom exception sent with `throwTo` has the
+same behavior as that exception thrown by the hook. It propagates after
+success and is discarded after an established failure or unsuccessful SSE
+terminal. If a callback already threw or was cancelled, its original exception
+remains primary during release.
 
 Across legacy, stable typed and beta SSE create and retrieve calls, an
 exception from your event callback propagates to the caller, including an

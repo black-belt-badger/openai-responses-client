@@ -3,7 +3,8 @@ module TransportSpec (spec) where
 
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO)
+import Control.Exception (AsyncException(ThreadKilled), Exception(..), asyncExceptionFromException,
+                          asyncExceptionToException, bracket, throwIO, throwTo)
 import Control.Monad (forM_, void)
 import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String))
 import Data.ByteString (ByteString)
@@ -21,7 +22,7 @@ import Network.Wai.Handler.Warp (testWithApplication)
 import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 import OpenAI.Responses.Client
-import OpenAI.Responses.Stream (StreamError(Interrupted), StreamEvent(FunctionCallArgumentsDelta, OtherEvent, TextDelta))
+import OpenAI.Responses.Stream (StreamError(Interrupted, ServiceEvent), StreamEvent(FunctionCallArgumentsDelta, OtherEvent, TextDelta))
 import SseFixture (frame, snapshot, terminalFrameBytes)
 import System.Timeout (timeout)
 import Test.Hspec
@@ -576,15 +577,33 @@ checkCreateNotReplayed send = do
     other -> expectationFailure ("expected exactly three requests including the two explicit controls, got " ++ show other)
 
 sseRoutes :: [(String, Client -> IO () -> IO (Either ClientError ()))]
-sseRoutes =
-  [ ("legacy create", \c cb -> fmap void $ streamResponse c textRequest (const cb))
-  , ("legacy retrieve", \c cb -> fmap void $ retrieveResponseStream c "r" R.retrieveDefaults (const cb))
-  , ("stable create", \c cb -> fmap void $ streamTypedResponse c (R.textCreate "m" "hi") (const cb))
-  , ("stable retrieve", \c cb -> fmap void $ retrieveTypedResponseStream c "r" R.retrieveDefaults (const cb))
-  , ("beta create", \c cb -> fmap void $ streamBetaResponse c R.Beta betaPayload (const cb))
-  , ("beta retrieve", \c cb -> fmap void $ retrieveBetaResponseStream c R.Beta "r" R.retrieveDefaults (const cb))
+sseRoutes = [(label, \client emit -> fmap void (send client emit)) | (label, send) <- terminalRoutes]
+
+-- Retain terminal kind and identity for assertions across the three public representations.
+terminalRoutes :: [(String, Client -> IO () -> IO (Either ClientError (Text, Text)))]
+terminalRoutes =
+  [ ("legacy create", \c cb -> fmap (fmap legacy) $ streamResponse c textRequest (const cb))
+  , ("legacy retrieve", \c cb -> fmap (fmap legacy) $ retrieveResponseStream c "r" R.retrieveDefaults (const cb))
+  , ("stable create", \c cb -> fmap (fmap stable) $ streamTypedResponse c (R.textCreate "m" "hi") (const cb))
+  , ("stable retrieve", \c cb -> fmap (fmap stable) $ retrieveTypedResponseStream c "r" R.retrieveDefaults (const cb))
+  , ("beta create", \c cb -> fmap (fmap beta) $ streamBetaResponse c R.Beta betaPayload (const cb))
+  , ("beta retrieve", \c cb -> fmap (fmap beta) $ retrieveBetaResponseStream c R.Beta "r" R.retrieveDefaults (const cb))
   ]
   where
+    legacy response = (kind, identifier response)
+      where
+        kind = case outcome response of
+          Completed -> "completed"
+          Failed _ -> "failed"
+          Incomplete _ -> "incomplete"
+          OtherStatus status -> status
+    stable = terminal R.responseId R.responseErrorEventMessage
+    beta = terminal R.betaResponseId R.betaResponseErrorEventMessage
+    terminal rid message value = case value of
+      R.Finished response -> ("completed", rid response)
+      R.Partial response -> ("incomplete", rid response)
+      R.Unsuccessful response -> ("failed", rid response)
+      R.StreamingError err -> ("error", message err)
     betaPayload = R.mkBetaCreateResponse
       { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
 
@@ -672,6 +691,14 @@ callbackFailureSpec = describe "SSE callback exception ownership" $
       _ <- assertion (\action -> call client (modifyIORef' delivered (+1) >> action))
       shouldReturn (readIORef delivered) 1
 
+data PlainStop = PlainStop deriving (Eq, Show)
+instance Exception PlainStop
+
+data RegisteredStop = RegisteredStop deriving (Eq, Show)
+instance Exception RegisteredStop where
+  toException = asyncExceptionToException
+  fromException = asyncExceptionFromException
+
 cleanupPrecedenceSpec :: Spec
 cleanupPrecedenceSpec = describe "HTTP cleanup failure precedence" $ do
   let limited = Wai.responseLBS status429 [("x-request-id", "req_cleanup")]
@@ -699,6 +726,36 @@ cleanupPrecedenceSpec = describe "HTTP cleanup failure precedence" $ do
     blocked <- newEmptyMVar
     withCloseHook limited (void (tryPutMVar entered ()) >> takeMVar blocked) $ \client ->
       cancelAfterEntry entered (createDetailed client textRequest)
+  let checkCustom response interrupt expected = do
+        entered <- newEmptyMVar
+        blocked <- newEmptyMVar
+        withCloseHook response (void (tryPutMVar entered ()) >> takeMVar blocked) $ \client -> do
+          finished <- newEmptyMVar
+          bracket (forkFinally (createDetailed client textRequest) (void . tryPutMVar finished)) killThread $ \worker -> do
+            await "blocked close hook" entered
+            throwTo worker interrupt
+            actual <- await "close interruption outcome" finished
+            either (Left . fromException) (Right . void) actual `shouldBe` expected
+      success = Wai.responseLBS status200 [] successBody
+  it "propagates registered custom cancellation during release after failure" $
+    checkCustom limited RegisteredStop (Left (Just RegisteredStop))
+  it "preserves the service error when a plain custom exception interrupts release" $
+    checkCustom limited PlainStop (Right (Left apiError) :: Either (Maybe PlainStop) (Either ClientError ()))
+  it "propagates a plain custom exception during release after success" $
+    checkCustom success PlainStop (Left (Just PlainStop))
+  it "propagates registered custom cancellation during release after success" $
+    checkCustom success RegisteredStop (Left (Just RegisteredStop))
+  forM_ terminalRoutes $ \(label, call) -> describe label $ do
+    forM_ [("failed", "failed"), ("incomplete", "incomplete")] $ \(kind, expected) ->
+      it ("keeps the " ++ show kind ++ " terminal when release fails") $
+        withCloseHook (streamBody (terminalFrameBytes kind "resp_cleanup")) failingClose $ \client ->
+          call client noEvent `shouldReturn` Right (expected, "resp_cleanup")
+    it "keeps the service-error event when release fails" $ do
+      let bytes = frame "{\"type\":\"error\",\"code\":\"server_error\",\"param\":null,\"sequence_number\":1,\"message\":\"try later\"}"
+          expected = if label `elem` ["legacy create", "legacy retrieve"]
+            then Left (StreamFailure (ServiceEvent (ServiceError (Just "server_error") "try later")))
+            else Right ("error", "try later")
+      withCloseHook (streamBody bytes) failingClose $ \client -> call client noEvent `shouldReturn` expected
   forM_ sseRoutes $ \(label, call) -> describe label $ do
     it "keeps the interrupted-stream result on clean EOF without a terminal" $
       withCloseHook (streamBody "") failingClose $ \client ->
