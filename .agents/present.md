@@ -11,3 +11,7 @@ cancellation. Loopback tests exercise the managed lifetime, upgrade and peer clo
 
 The shared SSE reader handles a fragmented leading BOM and dispatches CR-only
 frames as soon as the blank line arrives on an open connection.
+
+Pending delivery for #20, an interrupted HTTP error body preserves the status
+and any request ID supported by the public result. Detailed JSON and SSE calls
+return no service-error details for an incomplete body.

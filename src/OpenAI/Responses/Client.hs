@@ -72,7 +72,7 @@ createResponse :: Client -> TextRequest -> IO (Either ClientError TextResponse)
 createResponse (Client manager key) payload = protect $ do
   req <- requestFor key payload
   withClientResponse manager req $ \res readChunk ->
-    decodeResponse (responseStatus res) . LBS.fromChunks <$> brConsume readChunk
+    decodeResponse (responseStatus res) <$> readResponseBody (responseStatus res) readChunk
 
 decodeResponse :: Status -> LBS.ByteString -> Either ClientError TextResponse
 decodeResponse status body
@@ -172,7 +172,7 @@ streamOperation reader (Client manager key) operation emit = protect $ do
 
 readDetailedResponse :: FromJSON result => Manager -> Request -> IO (Either ClientError result)
 readDetailedResponse manager req = withClientResponse manager req $ \res readChunk -> do
-  body <- LBS.fromChunks <$> brConsume readChunk
+  body <- readResponseBody (responseStatus res) readChunk
   pure $ if statusIsSuccessful (responseStatus res)
     then either (Left . InvalidResponse) Right (eitherDecode body)
     else Left (serviceError res body)
@@ -183,8 +183,17 @@ readResponseStream reader manager req emit = withClientResponse manager req $ \r
   if statusIsSuccessful (responseStatus res)
     then either (Left . StreamFailure) Right <$> reader readChunk emit
     else do
-      body <- LBS.fromChunks <$> brConsume readChunk
+      body <- readResponseBody (responseStatus res) readChunk
       pure (Left (serviceError res body))
+
+-- A failed read cannot supply a complete error envelope. Keep the error
+-- status and headers already received, even if the prefix looks like JSON.
+readResponseBody :: Status -> BodyReader -> IO LBS.ByteString
+readResponseBody status readChunk
+  | statusIsSuccessful status = readBody
+  | otherwise = catch readBody (\TransportFailure -> pure LBS.empty)
+  where
+    readBody = LBS.fromChunks <$> brConsume readChunk
 
 withClientResponse :: Manager -> Request -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO a) -> IO a
 withClientResponse manager req use = mask $ \restore -> do
