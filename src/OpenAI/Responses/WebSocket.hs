@@ -1,0 +1,101 @@
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+
+-- | A stable Responses WebSocket session. Callers own turn ordering and lane
+-- routing. An interrupted exchange is never submitted again by this module.
+module OpenAI.Responses.WebSocket
+  ( ResponsesSocket, SocketError(..)
+  , withResponsesWebSocket, withResponsesWebSocketOn
+  , sendResponseEvent, receiveResponseEvent
+  ) where
+
+import Control.Exception (Handler(..), IOException, bracket, catches)
+import Data.Aeson (eitherDecode, encode)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as LBS
+import Data.Word (Word16)
+import qualified Network.Connection as Transport
+import qualified Network.TLS as TLS
+import qualified Network.WebSockets as WS
+import qualified Network.WebSockets.Stream as Wire
+import qualified OpenAI.Responses as R
+import System.IO.Error (isEOFError)
+
+newtype ResponsesSocket = ResponsesSocket WS.Connection
+
+data SocketError
+  = SocketHandshakeFailed
+  | SocketTransportFailed
+  | SocketInterrupted
+  | SocketClosed Word16 LBS.ByteString
+  | InvalidSocketMessage String
+  deriving (Eq, Show)
+
+-- | Connect to the OpenAI Responses endpoint with certificate validation and
+-- SNI. The TLS transport is closed when the session action exits.
+withResponsesWebSocket :: ByteString -> (ResponsesSocket -> IO a) -> IO (Either SocketError a)
+withResponsesWebSocket key action = do
+  result <- socketIO $ do
+    context <- Transport.initConnectionContext
+    bracket (Transport.connectTo context params) Transport.connectionClose $ \connection ->
+      withResponsesWebSocketOn connection key action
+  pure (result >>= id)
+  where
+    params = Transport.ConnectionParams
+      { Transport.connectionHostname = "api.openai.com"
+      , Transport.connectionPort = 443
+      , Transport.connectionUseSecure = Just (Transport.TLSSettingsSimple False False True TLS.defaultSupported)
+      , Transport.connectionUseSocks = Nothing
+      }
+
+-- | Use an already connected transport. The caller owns its security and
+-- lifetime. The upgrade retains the Responses path, host and bearer header.
+withResponsesWebSocketOn :: Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
+                         -> IO (Either SocketError a)
+withResponsesWebSocketOn connection key action = do
+  opened <- socketIO $ do
+    stream <- Wire.makeStream readChunk writeChunk
+    WS.newClientConnection stream "api.openai.com" "/v1/responses" options
+      [("Authorization", "Bearer " <> key)]
+  case opened of
+    Left err -> pure (Left err)
+    Right socket -> do
+      result <- action (ResponsesSocket socket)
+      _ <- socketIO (WS.sendClose socket ("" :: ByteString))
+      pure (Right result)
+  where
+    readChunk = do
+      bytes <- Transport.connectionGetChunk connection
+      pure (if BS.null bytes then Nothing else Just bytes)
+    writeChunk = maybe (pure ()) (Transport.connectionPut connection . LBS.toStrict)
+    options = WS.defaultConnectionOptions { WS.connectionStrictUnicode = True }
+
+sendResponseEvent :: ResponsesSocket -> R.ResponsesClientEvent -> IO (Either SocketError ())
+sendResponseEvent (ResponsesSocket connection) event =
+  socketIO (WS.sendTextData connection (encode event))
+
+-- | Protocol errors from the server arrive as typed 'R.ServerError' events.
+-- A closed connection cannot produce a response or terminal event.
+receiveResponseEvent :: ResponsesSocket -> IO (Either SocketError R.ResponsesServerEvent)
+receiveResponseEvent (ResponsesSocket connection) = do
+  result <- socketIO (WS.receiveDataMessage connection)
+  pure $ result >>= \message -> case message of
+    WS.Text bytes _ -> either (Left . InvalidSocketMessage) Right (eitherDecode bytes)
+    WS.Binary _ -> Left (InvalidSocketMessage "Expected a WebSocket text message")
+
+socketIO :: IO a -> IO (Either SocketError a)
+socketIO action = (Right <$> action) `catches`
+  [ Handler handleConnection
+  , Handler (\(_ :: WS.HandshakeException) -> pure (Left SocketHandshakeFailed))
+  , Handler (\(_ :: TLS.TLSException) -> pure (Left SocketTransportFailed))
+  , Handler handleIO
+  ]
+  where
+    handleConnection err = pure . Left $ case err of
+      WS.ConnectionClosed -> SocketInterrupted
+      WS.CloseRequest code reason -> SocketClosed code reason
+      WS.ParseException reason -> InvalidSocketMessage reason
+      WS.UnicodeException reason -> InvalidSocketMessage reason
+    handleIO :: IOException -> IO (Either SocketError a)
+    handleIO err = pure (Left (if isEOFError err then SocketInterrupted else SocketTransportFailed))

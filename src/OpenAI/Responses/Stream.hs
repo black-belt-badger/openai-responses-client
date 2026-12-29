@@ -1,25 +1,56 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OpenAI.Responses.Stream
-  ( StreamEvent(..), StreamError(..), readEventStream ) where
+  ( StreamEvent(..), StreamError(..), readEventStream
+  , readTypedEventStream, readBetaEventStream
+  ) where
 
 import Control.Applicative ((<|>))
 import Data.Aeson
-import Data.Aeson.Types (parseEither)
+import qualified Data.Aeson.KeyMap as KM
+import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.Attoparsec.ByteString as A
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
+import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 
-data StreamEvent = TextDelta Text | RefusalDelta Text | OtherEvent Text deriving (Eq, Show)
+data StreamEvent
+  = TextDelta Text
+  | RefusalDelta Text
+  | FunctionCallArgumentsDelta R.ResponseFunctionCallArgumentsDeltaEvent
+  | CustomToolCallInputDelta R.ResponseCustomToolCallInputDeltaEvent
+  | MCPCallArgumentsDelta R.ResponseMCPCallArgumentsDeltaEvent
+  | OtherEvent Text
+  deriving (Eq, Show)
 data StreamError = Interrupted | InvalidEvent String | ServiceEvent ServiceError deriving (Eq, Show)
 
-data Frame = End Response | Notice StreamEvent | ErrorFrame ServiceError
+data Frame event result = End result | Notice event | ErrorFrame ServiceError
 
 -- | Pull bytes until a terminal Responses event. Deltas are provisional.
+-- Callbacks follow wire order, including repeated frames.
 -- The reader returns an empty chunk at EOF, as http-client's BodyReader does.
 readEventStream :: IO ByteString -> (StreamEvent -> IO ()) -> IO (Either StreamError Response)
-readEventStream readChunk emit = loop [] BS.empty
+readEventStream = readFrames legacyEvent
+
+-- | Deliver the pinned stable events in wire order until a validated terminal.
+readTypedEventStream :: IO ByteString -> (R.ResponseStreamEvent -> IO ())
+                     -> IO (Either StreamError (R.Terminal R.Response R.ResponseErrorEvent))
+readTypedEventStream = readFrames (typedFrame R.terminal)
+
+-- | Deliver beta events including their beta-specific fields.
+readBetaEventStream :: IO ByteString -> (R.BetaResponseStreamEvent -> IO ())
+                    -> IO (Either StreamError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
+readBetaEventStream = readFrames (typedFrame R.betaTerminal)
+
+typedFrame :: FromJSON event => (event -> Maybe result) -> Value -> Parser (Frame event result)
+typedFrame finish value = do
+  event <- parseJSON value
+  pure (maybe (Notice event) End (finish event))
+
+readFrames :: (Value -> Parser (Frame event result)) -> IO ByteString -> (event -> IO ())
+           -> IO (Either StreamError result)
+readFrames event readChunk emit = loop [] BS.empty
   where
     loop fields remaining = do
       line <- A.parseWith readChunk lineParser remaining
@@ -43,18 +74,35 @@ readEventStream readChunk emit = loop [] BS.empty
       _ -> fields
     lineParser = A.takeTill (\w -> w == 10 || w == 13)
       <* (A.word8 10 <|> (A.word8 13 <* A.option () (() <$ A.word8 10)))
-    event = withObject "Responses stream event" $ \o -> do
-      kind <- o .: "type"
-      let finish predicate = do
-            response <- o .: "response"
-            if predicate (outcome response)
-              then pure (End response)
-              else fail "Terminal event and response status disagree"
-      case kind of
-        "response.completed" -> finish (== Completed)
-        "response.failed" -> finish (\s -> case s of Failed _ -> True; _ -> False)
-        "response.incomplete" -> finish (\s -> case s of Incomplete _ -> True; _ -> False)
-        "error" -> ErrorFrame <$> parseJSON (Object o)
-        "response.output_text.delta" -> Notice . TextDelta <$> o .: "delta"
-        "response.refusal.delta" -> Notice . RefusalDelta <$> o .: "delta"
-        _ -> pure (Notice (OtherEvent kind))
+legacyEvent :: Value -> Parser (Frame StreamEvent Response)
+legacyEvent value = flip (withObject "Responses stream event") value $ \o -> do
+  kind <- o .: "type"
+  let finish status = do
+        -- Validate the complete wire envelope before projecting the legacy
+        -- response. The event tag supplies status when the snapshot omits it.
+        wire <- parseJSON value
+        case R.terminal wire of
+          Just (R.Finished _) -> project status o
+          Just (R.Partial _) -> project status o
+          Just (R.Unsuccessful _) -> project status o
+          _ -> fail "Expected a terminal response snapshot"
+  case kind of
+    "response.completed" -> finish "completed"
+    "response.failed" -> finish "failed"
+    "response.incomplete" -> finish "incomplete"
+    "error" -> do
+      err <- parseJSON value
+      pure (ErrorFrame (ServiceError (R.responseErrorEventCode err) (R.responseErrorEventMessage err)))
+    "response.output_text.delta" -> Notice . TextDelta <$> o .: "delta"
+    "response.refusal.delta" -> Notice . RefusalDelta <$> o .: "delta"
+    "response.function_call_arguments.delta" ->
+      Notice . FunctionCallArgumentsDelta <$> parseJSON value
+    "response.custom_tool_call_input.delta" ->
+      Notice . CustomToolCallInputDelta <$> parseJSON value
+    "response.mcp_call_arguments.delta" ->
+      Notice . MCPCallArgumentsDelta <$> parseJSON value
+    _ -> pure (Notice (OtherEvent kind))
+  where
+    project status envelope = do
+      snapshot <- envelope .: "response"
+      End <$> parseJSON (Object (KM.insert "status" (String status) snapshot))

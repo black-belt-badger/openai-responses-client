@@ -21,6 +21,7 @@ library
   exposed-modules:
       OpenAI.Responses.Client
       OpenAI.Responses.Stream
+      OpenAI.Responses.WebSocket
   other-modules:
       Paths_openai_responses_client
   hs-source-dirs:
@@ -31,11 +32,15 @@ library
     , attoparsec
     , base >=4.20 && <5
     , bytestring
+    , case-insensitive
+    , crypton-connection
     , http-client
     , http-client-tls
     , http-types
     , openai-responses-api
     , text
+    , tls
+    , websockets
   default-language: Haskell2010
 
 test-suite openai-responses-client-spec
@@ -43,8 +48,10 @@ test-suite openai-responses-client-spec
   main-is: Spec.hs
   other-modules:
       ClientSpec
+      SseFixture
       StreamSpec
       TransportSpec
+      WebSocketSpec
       Paths_openai_responses_client
   hs-source-dirs:
       test
@@ -56,12 +63,15 @@ test-suite openai-responses-client-spec
     , aeson
     , base >=4.20 && <5
     , bytestring
+    , crypton-connection
     , hspec
     , http-client
     , http-types
+    , network
     , openai-responses-api
     , openai-responses-client
     , text
     , wai
     , warp
+    , websockets
   default-language: Haskell2010

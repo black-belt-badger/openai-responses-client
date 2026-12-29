@@ -13,7 +13,11 @@ library:
     - bytestring
     - aeson
     - http-client
+    - case-insensitive
     - http-client-tls
+    - crypton-connection
+    - tls
+    - websockets
     - http-types
     - attoparsec
     - text
@@ -33,5 +37,8 @@ tests:
       - http-client
       - wai
       - warp
+      - crypton-connection
+      - websockets
+      - network
     build-tools:
       - hspec-discover:hspec-discover

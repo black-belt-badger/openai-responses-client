@@ -1,19 +1,32 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OpenAI.Responses.Client
   ( Client, newClient, newClientWithManager, createResponse, createDetailed
-  , streamResponse, ClientError(..), decodeResponse ) where
+  , executeResponseRequest
+  , streamTypedResponse, retrieveTypedResponseStream
+  , streamBetaResponse, retrieveBetaResponseStream
+  , streamResponse, retrieveResponseStream, ClientError(..), decodeResponse ) where
 
-import Control.Exception (catch)
+import Control.Exception (catch, throwIO)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
+import Data.Text (Text)
+import qualified Data.Text.Encoding as TE
+import qualified Data.CaseInsensitive as CI
 import Network.HTTP.Client
+import qualified Network.HTTP.Client.Internal as HTTP
 import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Types (methodGet, methodPost, methodDelete, urlEncode)
 import Network.HTTP.Types.Status (Status, statusCode, statusIsSuccessful)
+import OpenAI.Responses (Optional(Present))
+import qualified OpenAI.Responses as R
+import qualified OpenAI.Responses.HTTP as Responses
 import OpenAI.Responses.API
 import OpenAI.Responses.Stream
+import System.Timeout (timeout)
 
 data Client = Client Manager ByteString
 
@@ -29,10 +42,15 @@ data ClientError = TransportError | HttpError Int | InvalidResponse String
 
 requestFor :: ToJSON a => ByteString -> a -> IO Request
 requestFor key payload = do
-  base <- parseRequest "https://api.openai.com/v1/responses"
+  base <- baseRequest key
   pure base { method = "POST"
-            , requestHeaders = [("Authorization", "Bearer " <> key), ("Content-Type", "application/json")]
-            , requestBody = RequestBodyLBS (encode payload)
+            , requestHeaders = requestHeaders base ++ [("Content-Type", "application/json")]
+            , requestBody = RequestBodyLBS (encode payload) }
+
+baseRequest :: ByteString -> IO Request
+baseRequest key = do
+  base <- parseRequest "https://api.openai.com/v1/responses"
+  pure base { requestHeaders = [("Authorization", "Bearer " <> key)]
             , checkResponse = \_ _ -> pure ()
             , redirectCount = 0 }
 
@@ -45,8 +63,8 @@ protect action = catch action unavailable
 createResponse :: Client -> TextRequest -> IO (Either ClientError TextResponse)
 createResponse (Client manager key) payload = protect $ do
   req <- requestFor key payload
-  res <- httpLbs req manager
-  pure (decodeResponse (responseStatus res) (responseBody res))
+  withClientResponse manager req $ \res readChunk ->
+    decodeResponse (responseStatus res) . LBS.fromChunks <$> brConsume readChunk
 
 decodeResponse :: Status -> LBS.ByteString -> Either ClientError TextResponse
 decodeResponse status body
@@ -56,22 +74,126 @@ decodeResponse status body
 createDetailed :: ToJSON a => Client -> a -> IO (Either ClientError OpenAI.Responses.API.Response)
 createDetailed (Client manager key) payload = protect $ do
   req <- requestFor key payload
-  res <- httpLbs req manager
-  pure $ if statusIsSuccessful (responseStatus res)
-    then either (Left . InvalidResponse) Right (eitherDecode (responseBody res))
-    else Left (serviceError res (responseBody res))
+  readDetailedResponse manager req
+
+-- | Execute any stable or opt-in beta Responses operation in JSON mode.
+-- Retrieve and create requests with streaming enabled need an SSE caller.
+executeResponseRequest :: FromJSON result
+                       => Client -> Responses.Request result event -> IO (Either ClientError result)
+executeResponseRequest (Client manager key) operation
+  | expectsStream = pure (Left (InvalidResponse "Expected a JSON Responses operation"))
+  | otherwise = protect $ do
+      request <- typedRequest key "application/json" parts
+      readDetailedResponse manager request
+  where
+    parts = Responses.requestParts operation
+    payload = Responses.body parts
+    expectsStream = Responses.Scalar "stream" "true" `elem` Responses.query parts
+      || case payload of
+        Just (Object fields) -> KM.lookup "stream" fields == Just (Bool True)
+        _ -> False
+
+typedRequest :: ByteString -> ByteString -> Responses.RequestParts -> IO Request
+typedRequest key accept parts = do
+  base <- baseRequest key
+  let payload = Responses.body parts
+      extraHeaders = [(CI.mk (TE.encodeUtf8 name), TE.encodeUtf8 value) | (name, value) <- Responses.headers parts]
+      jsonHeaders = [("Content-Type", "application/json") | Just _ <- [payload]]
+  pure $ setQueryString (concatMap queryValues (Responses.query parts)) base
+    { method = case Responses.method parts of
+        Responses.GET -> methodGet
+        Responses.POST -> methodPost
+        Responses.DELETE -> methodDelete
+    , path = BS.intercalate "/" ("/v1" : map encodeSegment (Responses.pathSegments parts))
+    , requestHeaders = ("Accept", accept) : jsonHeaders ++ extraHeaders ++ requestHeaders base
+    , requestBody = maybe (RequestBodyBS BS.empty) (RequestBodyLBS . encode) payload
+    }
+  where
+    encodeSegment "." = "%2E"
+    encodeSegment ".." = "%2E%2E"
+    encodeSegment segment = urlEncode True (TE.encodeUtf8 segment)
+    queryValues (Responses.Scalar name value) = [(TE.encodeUtf8 name, Just (TE.encodeUtf8 value))]
+    queryValues (Responses.ArrayParam name values) =
+      [(TE.encodeUtf8 name, Just (TE.encodeUtf8 value)) | value <- values]
 
 streamResponse :: ToJSON a => Client -> a -> (StreamEvent -> IO ()) -> IO (Either ClientError OpenAI.Responses.API.Response)
 streamResponse (Client manager key) payload emit = case toJSON payload of
   Object fields -> protect $ do
     req <- requestFor key (Object (KM.insert "stream" (Bool True) fields))
-    withResponse req manager $ \res ->
-      if statusIsSuccessful (responseStatus res)
-        then either (Left . StreamFailure) Right <$> readEventStream (brRead (responseBody res)) emit
-        else do
-          body <- LBS.fromChunks <$> brConsume (responseBody res)
-          pure (Left (serviceError res body))
+    readResponseStream readEventStream manager req emit
   _ -> pure (Left (InvalidResponse "Expected a request object"))
+
+-- | Stream an existing response using its ID. To resume, supply the last
+-- observed sequence in 'Responses.startingAfter'. The server selects the
+-- events strictly after that cursor. Each call makes one retrieval request.
+retrieveResponseStream :: Client -> Text -> Responses.RetrieveOptions -> (StreamEvent -> IO ())
+                       -> IO (Either ClientError OpenAI.Responses.API.Response)
+retrieveResponseStream client rid options =
+  streamOperation readEventStream client (Responses.Retrieve rid (streamOptions options))
+
+-- | Full stable events expose the created response ID and event cursor.
+streamTypedResponse :: Client -> R.CreateResponse -> (R.ResponseStreamEvent -> IO ())
+                    -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
+streamTypedResponse client payload = streamOperation readTypedEventStream client
+  (R.Create payload { R.createResponseStream = Present (Just True) })
+
+retrieveTypedResponseStream :: Client -> Text -> R.RetrieveOptions -> (R.ResponseStreamEvent -> IO ())
+                            -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
+retrieveTypedResponseStream client rid options =
+  streamOperation readTypedEventStream client (R.Retrieve rid (streamOptions options))
+
+streamBetaResponse :: Client -> R.BetaOptions -> R.BetaCreateResponse -> (R.BetaResponseStreamEvent -> IO ())
+                   -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
+streamBetaResponse client beta payload = streamOperation readBetaEventStream client
+  (R.BetaCreate beta payload { R.betaCreateResponseStream = Present (Just True) })
+
+retrieveBetaResponseStream :: Client -> R.BetaOptions -> Text -> R.RetrieveOptions
+                           -> (R.BetaResponseStreamEvent -> IO ())
+                           -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
+retrieveBetaResponseStream client beta rid options =
+  streamOperation readBetaEventStream client (R.BetaRetrieve beta rid (streamOptions options))
+
+streamOptions :: R.RetrieveOptions -> R.RetrieveOptions
+streamOptions options = options { R.stream = Present True }
+
+streamOperation :: (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+                -> Client -> R.Request response wireEvent -> (event -> IO ()) -> IO (Either ClientError result)
+streamOperation reader (Client manager key) operation emit = protect $ do
+  req <- typedRequest key "text/event-stream" (R.requestParts operation)
+  readResponseStream reader manager req emit
+
+readDetailedResponse :: FromJSON result => Manager -> Request -> IO (Either ClientError result)
+readDetailedResponse manager req = withClientResponse manager req $ \res readChunk -> do
+  body <- LBS.fromChunks <$> brConsume readChunk
+  pure $ if statusIsSuccessful (responseStatus res)
+    then either (Left . InvalidResponse) Right (eitherDecode body)
+    else Left (serviceError res body)
+
+readResponseStream :: (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+                   -> Manager -> Request -> (event -> IO ()) -> IO (Either ClientError result)
+readResponseStream reader manager req emit = withClientResponse manager req $ \res readChunk ->
+  if statusIsSuccessful (responseStatus res)
+    then either (Left . StreamFailure) Right <$> reader readChunk emit
+    else do
+      body <- LBS.fromChunks <$> brConsume readChunk
+      pure (Left (serviceError res body))
+
+withClientResponse :: Manager -> Request -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO a) -> IO a
+withClientResponse manager req use = withResponse req requestManager $ \res ->
+  use res (readWithTimeout (brRead (responseBody res)))
+  where
+    -- http-client can replay a write after losing the response on a reused
+    -- connection. Keep the existing pool and hooks, but disable that retry.
+    requestManager
+      | method req == methodGet = manager
+      | otherwise = manager { HTTP.mRetryableException = const False }
+    readWithTimeout readChunk = case HTTP.mResponseTimeout manager of
+      HTTP.ResponseTimeoutNone -> readChunk
+      HTTP.ResponseTimeoutMicro micros -> boundedRead micros readChunk
+      HTTP.ResponseTimeoutDefault -> boundedRead 30000000 readChunk
+    boundedRead micros readChunk = do
+      chunk <- timeout micros readChunk
+      maybe (throwIO (HttpExceptionRequest req ResponseTimeout)) pure chunk
 
 serviceError :: Network.HTTP.Client.Response body -> LBS.ByteString -> ClientError
 serviceError res body = ApiError (statusCode (responseStatus res))
