@@ -5,11 +5,11 @@
 -- routing. An interrupted exchange is never submitted again by this module.
 module OpenAI.Responses.WebSocket
   ( ResponsesSocket, SocketError(..)
-  , withResponsesWebSocket, withResponsesWebSocketOn
+  , withResponsesWebSocket, withResponsesWebSocketUsing, withResponsesWebSocketOn
   , sendResponseEvent, receiveResponseEvent
   ) where
 
-import Control.Exception (Handler(..), IOException, bracket, catches)
+import Control.Exception (Handler(..), IOException, SomeException, catches, mask, onException, try)
 import Data.Aeson (eitherDecode, encode)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -35,19 +35,33 @@ data SocketError
 -- | Connect to the OpenAI Responses endpoint with certificate validation and
 -- SNI. The TLS transport is closed when the session action exits.
 withResponsesWebSocket :: ByteString -> (ResponsesSocket -> IO a) -> IO (Either SocketError a)
-withResponsesWebSocket key action = do
-  result <- socketIO $ do
-    context <- Transport.initConnectionContext
-    bracket (Transport.connectTo context params) Transport.connectionClose $ \connection ->
-      withResponsesWebSocketOn connection key action
-  pure (result >>= id)
+withResponsesWebSocket = withResponsesWebSocketUsing connect
   where
+    connect = do
+      context <- Transport.initConnectionContext
+      Transport.connectTo context params
     params = Transport.ConnectionParams
       { Transport.connectionHostname = "api.openai.com"
       , Transport.connectionPort = 443
       , Transport.connectionUseSecure = Just (Transport.TLSSettingsSimple False False True TLS.defaultSupported)
       , Transport.connectionUseSocks = Nothing
       }
+
+-- | Acquire a trusted transport for a managed session. The client sends the
+-- bearer key on this connection and owns its lifetime after acquisition.
+withResponsesWebSocketUsing :: IO Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
+                            -> IO (Either SocketError a)
+withResponsesWebSocketUsing connect key action = mask $ \restore -> do
+  opened <- socketIO connect
+  case opened of
+    Left err -> pure (Left err)
+    Right connection -> do
+      let close = Transport.connectionClose connection
+      -- Keep the caller's exception primary if closing also fails.
+      result <- onException (restore (withResponsesWebSocketOn connection key action))
+                            (try close :: IO (Either SomeException ()))
+      closed <- socketIO close
+      pure (result <* closed)
 
 -- | Use an already connected transport. The caller owns its security and
 -- lifetime. The upgrade retains the Responses path, host and bearer header.
@@ -89,6 +103,8 @@ socketIO action = (Right <$> action) `catches`
   [ Handler handleConnection
   , Handler (\(_ :: WS.HandshakeException) -> pure (Left SocketHandshakeFailed))
   , Handler (\(_ :: TLS.TLSException) -> pure (Left SocketTransportFailed))
+  , Handler (\(_ :: Transport.HostCannotConnect) -> pure (Left SocketTransportFailed))
+  , Handler (\(_ :: Transport.HostNotResolved) -> pure (Left SocketTransportFailed))
   , Handler handleIO
   ]
   where

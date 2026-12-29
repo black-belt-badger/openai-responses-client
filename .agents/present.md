@@ -5,3 +5,6 @@ The client supports the existing text projection, structured non-streaming respo
 All six SSE entry points share the callback ownership contract in
 [the user guide](../docs/user/README.md). The offline transport suite checks
 exception propagation, peer-observed close and request counts for each path.
+
+The managed Responses WebSocket session preserves application exceptions and
+cancellation. Loopback tests exercise the managed lifetime, upgrade and peer close.
