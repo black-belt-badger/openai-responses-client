@@ -3,8 +3,8 @@
 module WebSocketSpec (spec) where
 
 import Control.Concurrent (forkFinally, killThread)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (bracket, try)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO, try)
 import Data.Aeson (Value, eitherDecode)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Text (Text)
@@ -13,8 +13,10 @@ import qualified Network.Socket as TCP
 import qualified Network.WebSockets as WS
 import qualified OpenAI.Responses as R
 import OpenAI.Responses.WebSocket
+import System.IO.Error (eofErrorType, mkIOError)
+import qualified Network.Socket.ByteString as Net
 import System.Timeout (timeout)
-import Test.Hspec (Expectation, Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy)
+import Test.Hspec (Expectation, Spec, describe, expectationFailure, it, shouldThrow, shouldBe, shouldReturn, shouldSatisfy)
 
 spec :: Spec
 spec = describe "stable Responses WebSocket over loopback" $ do
@@ -69,6 +71,48 @@ spec = describe "stable Responses WebSocket over loopback" $ do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket >>= (`shouldSatisfy` isInvalid)
       receiveResponseEvent socket `shouldReturn` Left (InvalidSocketMessage "Expected a WebSocket text message")
+  describe "managed lifetime" $ do
+    let callerFailure problem = withManagedPeer disconnected $ \connect ->
+          shouldThrow (withResponsesWebSocketUsing connect "fixture-key" (\_ -> throwIO problem))
+            (== problem)
+    it "preserves the caller's output exception and releases the connection" $
+      callerFailure (userError "caller sink")
+    it "preserves the caller's EOF exception and releases the connection" $
+      callerFailure (mkIOError eofErrorType "caller source" Nothing Nothing)
+    it "propagates cancellation and releases the connection" $
+      withManagedPeer disconnected $ \connect -> do
+        entered <- newEmptyMVar
+        wait <- newEmptyMVar :: IO (MVar ())
+        finished <- newEmptyMVar
+        let session = withResponsesWebSocketUsing connect "fixture-key" $ \_ ->
+              putMVar entered () >> takeMVar wait
+        bracket (forkFinally session (putMVar finished)) killThread $ \worker -> do
+          takeMVar entered
+          killThread worker
+          result <- takeMVar finished
+          case result of
+            Left ex -> fromException ex `shouldBe` Just ThreadKilled
+            Right _ -> expectationFailure "cancelled session returned"
+    it "returns the action result, sends a Close frame and releases the TCP connection" $
+      withListener (\sock -> do
+        pending <- WS.makePendingConnection sock WS.defaultConnectionOptions
+        WS.acceptRequest pending >>= expectClose
+        Net.recv sock 1 `shouldReturn` "") $ \connect ->
+          withResponsesWebSocketUsing connect "fixture-key" (\_ -> pure (42 :: Int))
+            `shouldReturn` Right 42
+    it "reports a rejected upgrade and releases the connection" $
+      withListener (\sock -> do
+        pending <- WS.makePendingConnection sock WS.defaultConnectionOptions
+        WS.rejectRequest pending "rejected"
+        Net.recv sock 1 `shouldReturn` "") $ \connect ->
+          withResponsesWebSocketUsing connect "fixture-key" (\_ -> expectationFailure "unexpected upgrade")
+            `shouldReturn` Left SocketHandshakeFailed
+    it "reports a refused TCP connection as a transport failure" $
+      bracket (TCP.socket TCP.AF_INET TCP.Stream TCP.defaultProtocol) TCP.close $ \reserved -> do
+        TCP.bind reserved (TCP.SockAddrInet 0 (TCP.tupleToHostAddress (127,0,0,1)))
+        port <- TCP.socketPort reserved
+        timeout 5000000 (withResponsesWebSocketUsing (connectLocal port) "fixture-key" (\_ -> pure ()))
+          `shouldReturn` Just (Left SocketTransportFailed)
   where
     isInvalid (Left (InvalidSocketMessage _)) = True
     isInvalid _ = False
@@ -132,25 +176,37 @@ expectFinished socket = do
     other -> fail ("expected stream event, got " ++ show other)
 
 withPeer :: (WS.Connection -> IO ()) -> (ResponsesSocket -> IO ()) -> Expectation
-withPeer server client = do
+withPeer server client = withManagedPeer server $ \connect ->
+  withResponsesWebSocketUsing connect "fixture-key" client `shouldReturn` Right ()
+
+disconnected :: WS.Connection -> Expectation
+disconnected socket =
+  shouldThrow (WS.receiveData socket :: IO LBS.ByteString) (== WS.ConnectionClosed)
+
+withManagedPeer :: (WS.Connection -> IO ()) -> (IO Transport.Connection -> Expectation) -> Expectation
+withManagedPeer server = withListener $ \sock -> do
+  pending <- WS.makePendingConnection sock WS.defaultConnectionOptions
+  let request = WS.pendingRequest pending
+  WS.requestPath request `shouldBe` "/v1/responses"
+  lookup "Host" (WS.requestHeaders request) `shouldBe` Just "api.openai.com"
+  lookup "Authorization" (WS.requestHeaders request) `shouldBe` Just "Bearer fixture-key"
+  WS.acceptRequest pending >>= server
+
+connectLocal :: TCP.PortNumber -> IO Transport.Connection
+connectLocal port = do
+  context <- Transport.initConnectionContext
+  Transport.connectTo context (Transport.ConnectionParams "127.0.0.1" port Nothing Nothing)
+
+withListener :: (TCP.Socket -> IO ()) -> (IO Transport.Connection -> Expectation) -> Expectation
+withListener server client = do
   completed <- timeout 5000000 $
     bracket (WS.makeListenSocket "127.0.0.1" 0) TCP.close $ \listener -> do
       port <- TCP.socketPort listener
       finished <- newEmptyMVar
-      let peer = bracket (fst <$> TCP.accept listener) TCP.close $ \connection -> do
-            pending <- WS.makePendingConnection connection WS.defaultConnectionOptions
-            let request = WS.pendingRequest pending
-            WS.requestPath request `shouldBe` "/v1/responses"
-            lookup "Host" (WS.requestHeaders request) `shouldBe` Just "api.openai.com"
-            lookup "Authorization" (WS.requestHeaders request) `shouldBe` Just "Bearer fixture-key"
-            WS.acceptRequest pending >>= server
+      let peer = bracket (fst <$> TCP.accept listener) TCP.close server
       bracket (forkFinally peer (putMVar finished)) killThread $ \_ -> do
-        context <- Transport.initConnectionContext
-        let params = Transport.ConnectionParams "127.0.0.1" port Nothing Nothing
-        bracket (Transport.connectTo context params) Transport.connectionClose $ \connection ->
-          withResponsesWebSocketOn connection "fixture-key" client `shouldReturn` Right ()
-        result <- takeMVar finished
-        either (expectationFailure . show) pure result
+        client (connectLocal port)
+        takeMVar finished >>= either (expectationFailure . show) pure
   completed `shouldBe` Just ()
 
 firstCommand, errorCommand, correctedCommand :: R.ResponsesClientEvent

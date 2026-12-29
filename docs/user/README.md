@@ -84,6 +84,14 @@ without a close frame reports an interruption or a transport error. A
 disconnect can leave acceptance of the last command uncertain, so the
 client leaves recovery to the caller.
 
+The managed session closes its transport when the action returns, throws, or
+is cancelled. Exceptions raised by the action propagate to the caller, including
+an output error or a caller-side EOF. A refused connection returns
+`SocketTransportFailed`, and a rejected WebSocket upgrade returns
+`SocketHandshakeFailed`. To supply a trusted connection and transfer ownership
+to the client, use `withResponsesWebSocketUsing`. The bearer key is sent over
+the supplied transport. With `withResponsesWebSocketOn`, the caller owns cleanup.
+
 ## HTTP timeouts, retries and cleanup
 
 The HTTP manager controls the response timeout. The same setting bounds
