@@ -24,3 +24,6 @@ in the [user guide](../docs/user/README.md#http-timeouts-retries-and-cleanup).
 
 Pending delivery for #22, the WebSocket sender checks the 512 KiB encoded
 JSON limit before writing an append command.
+
+Pending delivery for #28, detailed JSON and SSE HTTP errors redact fields
+that contain the configured bearer key before returning them to callers.

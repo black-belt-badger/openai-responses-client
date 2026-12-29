@@ -8,6 +8,7 @@ module OpenAI.Responses.Client
 
 import Control.Exception (Exception, SomeAsyncException, SomeException, catch, catchJust,
                           evaluate, fromException, mask, onException, throwIO, try)
+import Control.Monad (mfilter)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
@@ -81,19 +82,19 @@ decodeResponse status body
   | otherwise = Left (HttpError (statusCode status))
 
 createDetailed :: ToJSON a => Client -> a -> IO (Either ClientError OpenAI.Responses.API.Response)
-createDetailed (Client manager key) payload = protect $ do
+createDetailed client@(Client _ key) payload = protect $ do
   req <- requestFor key payload
-  readDetailedResponse manager req
+  readDetailedResponse client req
 
 -- | Execute any stable or opt-in beta Responses operation in JSON mode.
 -- Retrieve and create requests with streaming enabled need an SSE caller.
 executeResponseRequest :: FromJSON result
                        => Client -> Responses.Request result event -> IO (Either ClientError result)
-executeResponseRequest (Client manager key) operation
+executeResponseRequest client@(Client _ key) operation
   | expectsStream = pure (Left (InvalidResponse "Expected a JSON Responses operation"))
   | otherwise = protect $ do
       request <- typedRequest key "application/json" parts
-      readDetailedResponse manager request
+      readDetailedResponse client request
   where
     parts = Responses.requestParts operation
     payload = Responses.body parts
@@ -126,10 +127,10 @@ typedRequest key accept parts = do
       [(TE.encodeUtf8 name, Just (TE.encodeUtf8 value)) | value <- values]
 
 streamResponse :: ToJSON a => Client -> a -> (StreamEvent -> IO ()) -> IO (Either ClientError OpenAI.Responses.API.Response)
-streamResponse (Client manager key) payload emit = case toJSON payload of
+streamResponse client@(Client _ key) payload emit = case toJSON payload of
   Object fields -> protect $ do
     req <- requestFor key (Object (KM.insert "stream" (Bool True) fields))
-    readResponseStream ((== Completed) . outcome) readEventStream manager req emit
+    readResponseStream ((== Completed) . outcome) readEventStream client req emit
   _ -> pure (Left (InvalidResponse "Expected a request object"))
 
 -- | Stream an existing response using its ID. To resume, supply the last
@@ -171,25 +172,25 @@ terminalCompleted _ = False
 
 streamOperation :: (result -> Bool) -> (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
                 -> Client -> R.Request response wireEvent -> (event -> IO ()) -> IO (Either ClientError result)
-streamOperation completed reader (Client manager key) operation emit = protect $ do
+streamOperation completed reader client@(Client _ key) operation emit = protect $ do
   req <- typedRequest key "text/event-stream" (R.requestParts operation)
-  readResponseStream completed reader manager req emit
+  readResponseStream completed reader client req emit
 
-readDetailedResponse :: FromJSON result => Manager -> Request -> IO (Either ClientError result)
-readDetailedResponse manager req = withClientResponse (const True) manager req $ \res readChunk -> do
+readDetailedResponse :: FromJSON result => Client -> Request -> IO (Either ClientError result)
+readDetailedResponse (Client manager key) req = withClientResponse (const True) manager req $ \res readChunk -> do
   body <- readResponseBody (responseStatus res) readChunk
   pure $ if statusIsSuccessful (responseStatus res)
     then either (Left . InvalidResponse) Right (eitherDecode body)
-    else Left (serviceError res body)
+    else Left (serviceError key res body)
 
 readResponseStream :: (result -> Bool) -> (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
-                   -> Manager -> Request -> (event -> IO ()) -> IO (Either ClientError result)
-readResponseStream completed reader manager req emit = withClientResponse completed manager req $ \res readChunk ->
+                   -> Client -> Request -> (event -> IO ()) -> IO (Either ClientError result)
+readResponseStream completed reader (Client manager key) req emit = withClientResponse completed manager req $ \res readChunk ->
   if statusIsSuccessful (responseStatus res)
     then either (Left . StreamFailure) Right <$> reader readChunk emit
     else do
       body <- readResponseBody (responseStatus res) readChunk
-      pure (Left (serviceError res body))
+      pure (Left (serviceError key res body))
 
 -- A failed read cannot supply a complete error envelope. Keep the error
 -- status and headers already received, even if the prefix looks like JSON.
@@ -235,7 +236,13 @@ withClientResponse completed manager req use = mask $ \restore -> do
       chunk <- timeout micros readChunk
       maybe (throwIO (HttpExceptionRequest req ResponseTimeout)) pure chunk
 
-serviceError :: Network.HTTP.Client.Response body -> LBS.ByteString -> ClientError
-serviceError res body = ApiError (statusCode (responseStatus res))
-  (lookup "x-request-id" (responseHeaders res))
-  (decode body >>= parseMaybe (withObject "Error envelope" (.: "error")))
+serviceError :: ByteString -> Network.HTTP.Client.Response body -> LBS.ByteString -> ClientError
+serviceError key res body = ApiError (statusCode (responseStatus res))
+  (mfilter safe (lookup "x-request-id" (responseHeaders res)))
+  (redact <$> (decode body >>= parseMaybe (withObject "Error envelope" (.: "error"))))
+  where
+    safe value = BS.null key || not (key `BS.isInfixOf` value)
+    redact err = err
+      { errorCode = mfilter (safe . TE.encodeUtf8) (errorCode err)
+      , errorMessage = if safe (TE.encodeUtf8 (errorMessage err)) then errorMessage err else ""
+      }
