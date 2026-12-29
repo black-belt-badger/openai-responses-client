@@ -14,6 +14,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
 import qualified Network.HTTP.Client as HTTP
+import qualified Network.HTTP.Client.Internal as Internal
 import Network.HTTP.Types
 import qualified Network.Wai as Wai
 import Network.Wai.Handler.Warp (testWithApplication)
@@ -572,14 +573,17 @@ callbackFailureSpec :: Spec
 callbackFailureSpec = describe "SSE callback exception ownership" $
   forM_ routes $ \(name, call) -> describe name $ do
     it "propagates the caller's HTTP exception" $
-      check call $ \run -> shouldThrow (run (throwIO (HTTP.InvalidUrlException "caller-url" "callback-marker"))) $
+      check HTTP.defaultManagerSettings call $ \run -> shouldThrow (run (throwIO (HTTP.InvalidUrlException "caller-url" "callback-marker"))) $
         \e -> case e of
           HTTP.InvalidUrlException url reason -> (url, reason) == ("caller-url", "callback-marker")
           _ -> False
+    it "preserves the caller exception when cleanup also throws" $
+      check closeFailureSettings call $ \run -> shouldThrow (run (throwIO (userError "primary-callback")))
+        (== userError "primary-callback")
     it "propagates an ordinary caller exception" $
-      check call $ \run -> shouldThrow (run (throwIO (userError "callback-marker"))) (== userError "callback-marker")
+      check HTTP.defaultManagerSettings call $ \run -> shouldThrow (run (throwIO (userError "callback-marker"))) (== userError "callback-marker")
     it "propagates cancellation during delivery" $
-      check call $ \run -> do
+      check HTTP.defaultManagerSettings call $ \run -> do
         entered <- newEmptyMVar
         blocked <- newEmptyMVar
         finished <- newEmptyMVar
@@ -605,13 +609,22 @@ callbackFailureSpec = describe "SSE callback exception ownership" $
       { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
     delta seqNo = frame ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> seqNo
       <> ",\"item_id\":\"item\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\"part\"}")
-    check call assertion = checkStalledConnection (sseHeaders <> delta "1" <> delta "2") $ \client -> do
+    closeFailureSettings = HTTP.defaultManagerSettings { HTTP.managerModifyResponse = \res ->
+      pure $ if lookup hContentType (HTTP.responseHeaders res) == Just "text/event-stream"
+        then res { Internal.responseClose' = Internal.ResponseClose $ do
+                     HTTP.responseClose res
+                     throwIO (HTTP.InvalidUrlException "close-hook" "secondary") }
+        else res }
+    check settings call assertion = checkStalledWith settings (sseHeaders <> delta "1" <> delta "2") $ \client -> do
       delivered <- newIORef (0 :: Int)
       _ <- assertion (\action -> call client (modifyIORef' delivered (+1) >> action))
       shouldReturn (readIORef delivered) 1
 
 checkStalledConnection :: ByteString -> (Client -> Expectation) -> Expectation
-checkStalledConnection prefix firstCall = do
+checkStalledConnection = checkStalledWith HTTP.defaultManagerSettings
+
+checkStalledWith :: HTTP.ManagerSettings -> ByteString -> (Client -> Expectation) -> Expectation
+checkStalledWith baseSettings prefix firstCall = do
   disconnected <- newEmptyMVar
   requests <- newIORef []
   let app req respond = do
@@ -623,7 +636,7 @@ checkStalledConnection prefix firstCall = do
       peer signal readPeer writePeer = do
         if BS.null prefix then pure () else writePeer prefix
         readPeer >>= void . tryPutMVar signal . BS.null
-      settings = HTTP.defaultManagerSettings { HTTP.managerResponseTimeout = HTTP.responseTimeoutMicro 250000 }
+      settings = baseSettings { HTTP.managerResponseTimeout = HTTP.responseTimeoutMicro 250000 }
   result <- timeout 5000000 $ withLoopbackSettings settings app $ \client -> do
     firstCall client
     await "closed timed-out or completed body" disconnected `shouldReturn` True
