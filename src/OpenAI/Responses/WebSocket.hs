@@ -86,8 +86,13 @@ withResponsesWebSocketOn connection key action = do
     options = WS.defaultConnectionOptions { WS.connectionStrictUnicode = True }
 
 sendResponseEvent :: ResponsesSocket -> R.ResponsesClientEvent -> IO (Either SocketError ())
-sendResponseEvent (ResponsesSocket connection) event =
-  socketIO (WS.sendTextData connection (encode event))
+sendResponseEvent (ResponsesSocket connection) event
+  | R.ClientContentPartBufferAppend _ <- event
+  , not (LBS.null (LBS.drop (512 * 1024) payload)) =
+      pure (Left (InvalidSocketMessage "Encoded content_part_buffer.append exceeds 512 KiB"))
+  | otherwise = socketIO (WS.sendTextData connection payload)
+  where
+    payload = encode event
 
 -- | Protocol errors from the server arrive as typed 'R.ServerError' events.
 -- A closed connection cannot produce a response or terminal event.

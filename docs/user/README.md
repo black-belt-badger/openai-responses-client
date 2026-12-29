@@ -82,6 +82,13 @@ call, and the function's output. Set the lane and any per-turn options
 before sending the command over the same connection. The function result
 carries the call ID, and the create carries the previous response ID.
 
+For `content_part_buffer.append`, use `R.bufferAppend` to build a checked
+chunk of up to 256 KiB of raw audio. Before sending any append, including a
+directly constructed record, `sendResponseEvent` checks the complete encoded
+JSON payload. Exactly 524,288 bytes is allowed. A larger append returns
+`Left (InvalidSocketMessage "Encoded content_part_buffer.append exceeds 512 KiB")`
+locally. No frame is written, and the session can send the next command.
+
 A server rejection arrives as `R.ServerError` on the event stream.
 `SocketClosed` carries a peer close code and reason. A connection that ends
 without a close frame reports an interruption or a transport error. A
