@@ -102,8 +102,12 @@ The HTTP manager controls the response timeout. The same setting bounds
 individual response-body reads, including SSE waits between chunks. The
 default is 30 seconds. Set `managerResponseTimeout` on a manager passed to
 `newClientWithManager` to change this or disable it. Time spent in the caller's
-SSE callback is outside the read timeout. HTTP timeouts and broken HTTP
-connections return `TransportError`, which carries no credentials.
+SSE callback is outside the read timeout. A transport failure before headers
+or while reading a successful response returns `TransportError`. After a non-success status arrives, an
+interrupted body read preserves that status. Detailed JSON and SSE calls
+return `ApiError status requestId Nothing`, retaining the request ID when
+present. A malformed error body also has no decoded service error. The legacy
+`createResponse` call reports only `HttpError status`.
 
 The client disables the HTTP manager's automatic replay for mutations,
 including JSON and SSE creates, even when a pooled connection fails.
@@ -119,5 +123,4 @@ Across legacy, stable typed and beta SSE create and retrieve calls, an
 exception from your event callback propagates to the caller, including an
 HTTP exception from another request or asynchronous cancellation. Delivery
 stops at that callback, the response closes and the client does not replay
-the request. Only failures in the client's own HTTP operations are converted
-to TransportError.
+the request. The client's HTTP error handling applies only to its own transport operations.

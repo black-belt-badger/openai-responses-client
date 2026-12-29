@@ -34,6 +34,7 @@ spec = do
   sseContinuationSpec
   typedSseContinuationSpec
   transportRecoverySpec
+  httpErrorBodySpec
   callbackFailureSpec
   framingSpec
 
@@ -532,12 +533,15 @@ textRequest :: TextRequest
 textRequest = TextRequest "fixture-model" "hello"
 
 createCalls :: [(String, Client -> IO (Either ClientError ()))]
-createCalls =
+createCalls = jsonCreateCalls ++
+  [ ("SSE create", \client -> fmap void (streamResponse client textRequest (\_ -> pure ()))) ]
+
+jsonCreateCalls :: [(String, Client -> IO (Either ClientError ()))]
+jsonCreateCalls =
   [ ("legacy create", \client -> fmap void (createResponse client textRequest))
   , ("detailed create", \client -> fmap void (createDetailed client textRequest))
   , ("typed stable create", \client -> fmap void (executeResponseRequest client (R.Create (R.textCreate "fixture-model" "hello"))))
   , ("typed beta create", \client -> fmap void (executeResponseRequest client (R.BetaCreate R.Beta betaCreate)))
-  , ("SSE create", \client -> fmap void (streamResponse client textRequest (\_ -> pure ())))
   ]
   where
     betaCreate = R.mkBetaCreateResponse
@@ -582,6 +586,45 @@ sseRoutes =
   where
     betaPayload = R.mkBetaCreateResponse
       { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
+
+httpErrorBodySpec :: Spec
+httpErrorBodySpec = describe "HTTP error body precedence over loopback" $
+  forM_ routes $ \(label, call) -> describe label $ do
+    let expected details = if label == "legacy create"
+          then HttpError 429 else ApiError 429 (Just "req_limited") details
+        check response failure = do
+          requests <- newIORef (0 :: Int)
+          releases <- newIORef (0 :: Int)
+          let app req respond = do
+                _ <- Wai.strictRequestBody req
+                modifyIORef' requests (+ 1)
+                respond response
+              settings = HTTP.defaultManagerSettings
+                { HTTP.managerResponseTimeout = HTTP.responseTimeoutMicro 250000
+                , HTTP.managerModifyResponse = \res -> pure res
+                    { Internal.responseClose' = Internal.ResponseClose $
+                        modifyIORef' releases (+ 1) >> HTTP.responseClose res } }
+          timeout 5000000 (withLoopbackSettings settings app call) `shouldReturn` Just (Left failure)
+          readIORef requests `shouldReturn` 1
+          readIORef releases `shouldReturn` 1
+        complete = Wai.responseLBS status429 [("x-request-id", "req_limited")]
+        -- Even a parseable prefix is incomplete until the HTTP body ends cleanly.
+        partial = "HTTP/1.1 429 Too Many Requests\r\nx-request-id: req_limited\r\nContent-Length: 1024\r\n\r\n" <> envelope
+    it "decodes a complete service error" $
+      check (complete (LBS.fromStrict envelope)) (expected (Just (ServiceError Nothing "slow down")))
+    it "retains headers on malformed JSON" $
+      check (complete "{") (expected Nothing)
+    it "retains headers after premature EOF" $
+      check (Wai.responseRaw (\_ write -> write partial) unexpectedStreamRequest) (expected Nothing)
+    it "retains headers when the error body stalls" $
+      check (Wai.responseRaw (\readPeer write -> write partial >> void readPeer) unexpectedStreamRequest) (expected Nothing)
+    it "reports transport failure before headers and releases the connection" $
+      checkStalledConnection "" $ \client -> call client `shouldReturn` Left TransportError
+  where
+    envelope = "{\"error\":{\"message\":\"slow down\"}}"
+    routes = jsonCreateCalls ++
+      [ ("SSE " ++ label, \client -> send client (expectationFailure "event on HTTP error"))
+      | (label, send) <- sseRoutes ]
 
 framingSpec :: Spec
 framingSpec = describe "SSE wire framing" $
