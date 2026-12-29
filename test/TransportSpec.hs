@@ -3,7 +3,7 @@ module TransportSpec (spec) where
 
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException(ThreadKilled), bracket, fromException)
+import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO)
 import Control.Monad (forM_, void)
 import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String))
 import Data.ByteString (ByteString)
@@ -33,6 +33,7 @@ spec = do
   sseContinuationSpec
   typedSseContinuationSpec
   transportRecoverySpec
+  callbackFailureSpec
 
 legacySpec :: Spec
 legacySpec = describe "POST /v1/responses over a loopback socket" $ do
@@ -566,6 +567,48 @@ checkCreateNotReplayed send = do
       (verb, route) `shouldBe` (methodPost, "/v1/responses")
       (decode body :: Maybe Value) `shouldSatisfy` maybe False (const True)
     other -> expectationFailure ("expected exactly three requests including the two explicit controls, got " ++ show other)
+
+callbackFailureSpec :: Spec
+callbackFailureSpec = describe "SSE callback exception ownership" $
+  forM_ routes $ \(name, call) -> describe name $ do
+    it "propagates the caller's HTTP exception" $
+      check call $ \run -> shouldThrow (run (throwIO (HTTP.InvalidUrlException "caller-url" "callback-marker"))) $
+        \e -> case e of
+          HTTP.InvalidUrlException url reason -> (url, reason) == ("caller-url", "callback-marker")
+          _ -> False
+    it "propagates an ordinary caller exception" $
+      check call $ \run -> shouldThrow (run (throwIO (userError "callback-marker"))) (== userError "callback-marker")
+    it "propagates cancellation during delivery" $
+      check call $ \run -> do
+        entered <- newEmptyMVar
+        blocked <- newEmptyMVar
+        finished <- newEmptyMVar
+        bracket (forkFinally (run (void (tryPutMVar entered ()) >> takeMVar blocked))
+                   (void . tryPutMVar finished)) killThread $ \worker -> do
+          await "callback entry" entered
+          killThread worker
+          workerResult <- await "callback cancellation" finished
+          case workerResult of
+            Left ex -> shouldBe (fromException ex) (Just ThreadKilled)
+            Right _ -> expectationFailure "stream returned after callback cancellation"
+  where
+    routes :: [(String, Client -> IO () -> IO (Either ClientError ()))]
+    routes =
+      [ ("legacy create", \c cb -> fmap void $ streamResponse c textRequest (const cb))
+      , ("legacy retrieve", \c cb -> fmap void $ retrieveResponseStream c "r" R.retrieveDefaults (const cb))
+      , ("stable create", \c cb -> fmap void $ streamTypedResponse c (R.textCreate "m" "hi") (const cb))
+      , ("stable retrieve", \c cb -> fmap void $ retrieveTypedResponseStream c "r" R.retrieveDefaults (const cb))
+      , ("beta create", \c cb -> fmap void $ streamBetaResponse c R.Beta betaPayload (const cb))
+      , ("beta retrieve", \c cb -> fmap void $ retrieveBetaResponseStream c R.Beta "r" R.retrieveDefaults (const cb))
+      ]
+    betaPayload = R.mkBetaCreateResponse
+      { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
+    delta seqNo = frame ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> seqNo
+      <> ",\"item_id\":\"item\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\"part\"}")
+    check call assertion = checkStalledConnection (sseHeaders <> delta "1" <> delta "2") $ \client -> do
+      delivered <- newIORef (0 :: Int)
+      _ <- assertion (\action -> call client (modifyIORef' delivered (+1) >> action))
+      shouldReturn (readIORef delivered) 1
 
 checkStalledConnection :: ByteString -> (Client -> Expectation) -> Expectation
 checkStalledConnection prefix firstCall = do
