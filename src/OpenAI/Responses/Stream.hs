@@ -4,7 +4,7 @@ module OpenAI.Responses.Stream
   , readTypedEventStream, readBetaEventStream
   ) where
 
-import Control.Applicative ((<|>))
+import Control.Monad (void)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
@@ -50,30 +50,36 @@ typedFrame finish value = do
 
 readFrames :: (Value -> Parser (Frame event result)) -> IO ByteString -> (event -> IO ())
            -> IO (Either StreamError result)
-readFrames event readChunk emit = loop [] BS.empty
+readFrames event readChunk emit = loop (optional (A.string "\xef\xbb\xbf")) [] BS.empty
   where
-    loop fields remaining = do
-      line <- A.parseWith readChunk lineParser remaining
+    optional parser = A.option () (void parser)
+    loop prefix fields remaining = do
+      line <- A.parseWith readChunk (prefix *> lineParser) remaining
       case line of
-        A.Done rest value
-          | BS.null value -> dispatch fields rest
-          | otherwise -> loop (addField value fields) rest
+        A.Done rest (value, ending) -> do
+          -- CR already ended this line. Consume an optional LF only when
+          -- reading the next line, after dispatching any completed event.
+          let nextPrefix = if ending == 13 then optional (A.word8 10) else pure ()
+              next nextFields = loop nextPrefix nextFields rest
+          if BS.null value
+            then dispatch fields (next [])
+            else next (addField value fields)
         _ -> pure (Left Interrupted)
-    dispatch [] rest = loop [] rest
-    dispatch fields rest = case BS.intercalate "\n" (reverse fields) of
+    dispatch [] next = next
+    dispatch fields next = case BS.intercalate "\n" (reverse fields) of
       "[DONE]" -> pure (Left Interrupted)
       bytes -> case eitherDecodeStrict' bytes >>= parseEither event of
         Left err -> pure (Left (InvalidEvent err))
         Right (End terminal) -> pure (Right terminal)
         Right (ErrorFrame err) -> pure (Left (ServiceEvent err))
-        Right (Notice delta) -> emit delta >> loop [] rest
+        Right (Notice delta) -> emit delta >> next
     addField line fields = case BS.break (== 58) line of
       ("data", suffix) ->
         let value = BS.drop 1 suffix
         in maybe value id (BS.stripPrefix " " value) : fields
       _ -> fields
-    lineParser = A.takeTill (\w -> w == 10 || w == 13)
-      <* (A.word8 10 <|> (A.word8 13 <* A.option () (() <$ A.word8 10)))
+    lineParser = (,) <$> A.takeTill (\w -> w == 10 || w == 13) <*> A.anyWord8
+
 legacyEvent :: Value -> Parser (Frame StreamEvent Response)
 legacyEvent value = flip (withObject "Responses stream event") value $ \o -> do
   kind <- o .: "type"

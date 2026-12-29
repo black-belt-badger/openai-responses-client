@@ -8,3 +8,6 @@ exception propagation, peer-observed close and request counts for each path.
 
 The managed Responses WebSocket session preserves application exceptions and
 cancellation. Loopback tests exercise the managed lifetime, upgrade and peer close.
+
+The shared SSE reader handles a fragmented leading BOM and dispatches CR-only
+frames as soon as the blank line arrives on an open connection.

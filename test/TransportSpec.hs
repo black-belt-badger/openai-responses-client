@@ -35,6 +35,7 @@ spec = do
   typedSseContinuationSpec
   transportRecoverySpec
   callbackFailureSpec
+  framingSpec
 
 legacySpec :: Spec
 legacySpec = describe "POST /v1/responses over a loopback socket" $ do
@@ -569,9 +570,35 @@ checkCreateNotReplayed send = do
       (decode body :: Maybe Value) `shouldSatisfy` maybe False (const True)
     other -> expectationFailure ("expected exactly three requests including the two explicit controls, got " ++ show other)
 
+sseRoutes :: [(String, Client -> IO () -> IO (Either ClientError ()))]
+sseRoutes =
+  [ ("legacy create", \c cb -> fmap void $ streamResponse c textRequest (const cb))
+  , ("legacy retrieve", \c cb -> fmap void $ retrieveResponseStream c "r" R.retrieveDefaults (const cb))
+  , ("stable create", \c cb -> fmap void $ streamTypedResponse c (R.textCreate "m" "hi") (const cb))
+  , ("stable retrieve", \c cb -> fmap void $ retrieveTypedResponseStream c "r" R.retrieveDefaults (const cb))
+  , ("beta create", \c cb -> fmap void $ streamBetaResponse c R.Beta betaPayload (const cb))
+  , ("beta retrieve", \c cb -> fmap void $ retrieveBetaResponseStream c R.Beta "r" R.retrieveDefaults (const cb))
+  ]
+  where
+    betaPayload = R.mkBetaCreateResponse
+      { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
+
+framingSpec :: Spec
+framingSpec = describe "SSE wire framing" $
+  forM_ sseRoutes $ \(name, call) -> describe name $ do
+    let verify body = checkStalledConnection (sseHeaders <> body) $ \client -> do
+          delivered <- newIORef (0 :: Int)
+          shouldReturn (call client (modifyIORef' delivered (+1))) (Right ())
+          shouldReturn (readIORef delivered) 1
+        delta = frame "{\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"i\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\"first\"}"
+        bodyLF = delta <> terminalFrame
+    it "delivers the first event after a UTF-8 BOM" $ verify ("\xef\xbb\xbf" <> bodyLF)
+    it "dispatches CR-only frames while the peer stays open" $
+      verify (BS.map (\w -> if w == 10 then 13 else w) bodyLF)
+
 callbackFailureSpec :: Spec
 callbackFailureSpec = describe "SSE callback exception ownership" $
-  forM_ routes $ \(name, call) -> describe name $ do
+  forM_ sseRoutes $ \(name, call) -> describe name $ do
     it "propagates the caller's HTTP exception" $
       check HTTP.defaultManagerSettings call $ \run -> shouldThrow (run (throwIO (HTTP.InvalidUrlException "caller-url" "callback-marker"))) $
         \e -> case e of
@@ -596,17 +623,6 @@ callbackFailureSpec = describe "SSE callback exception ownership" $
             Left ex -> shouldBe (fromException ex) (Just ThreadKilled)
             Right _ -> expectationFailure "stream returned after callback cancellation"
   where
-    routes :: [(String, Client -> IO () -> IO (Either ClientError ()))]
-    routes =
-      [ ("legacy create", \c cb -> fmap void $ streamResponse c textRequest (const cb))
-      , ("legacy retrieve", \c cb -> fmap void $ retrieveResponseStream c "r" R.retrieveDefaults (const cb))
-      , ("stable create", \c cb -> fmap void $ streamTypedResponse c (R.textCreate "m" "hi") (const cb))
-      , ("stable retrieve", \c cb -> fmap void $ retrieveTypedResponseStream c "r" R.retrieveDefaults (const cb))
-      , ("beta create", \c cb -> fmap void $ streamBetaResponse c R.Beta betaPayload (const cb))
-      , ("beta retrieve", \c cb -> fmap void $ retrieveBetaResponseStream c R.Beta "r" R.retrieveDefaults (const cb))
-      ]
-    betaPayload = R.mkBetaCreateResponse
-      { R.betaCreateResponseModel = R.Present "m", R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
     delta seqNo = frame ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> seqNo
       <> ",\"item_id\":\"item\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\"part\"}")
     closeFailureSettings = HTTP.defaultManagerSettings { HTTP.managerModifyResponse = \res ->
