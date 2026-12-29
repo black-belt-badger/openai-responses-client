@@ -6,7 +6,8 @@ module OpenAI.Responses.Client
   , streamBetaResponse, retrieveBetaResponseStream
   , streamResponse, retrieveResponseStream, ClientError(..), decodeResponse ) where
 
-import Control.Exception (Exception, SomeException, catch, mask, onException, throwIO, try)
+import Control.Exception (Exception, SomeAsyncException, SomeException, catch, catchJust,
+                          evaluate, fromException, mask, onException, throwIO, try)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
@@ -71,7 +72,7 @@ protect action = catch action (\TransportFailure -> pure (Left TransportError))
 createResponse :: Client -> TextRequest -> IO (Either ClientError TextResponse)
 createResponse (Client manager key) payload = protect $ do
   req <- requestFor key payload
-  withClientResponse manager req $ \res readChunk ->
+  withClientResponse (const True) manager req $ \res readChunk ->
     decodeResponse (responseStatus res) <$> readResponseBody (responseStatus res) readChunk
 
 decodeResponse :: Status -> LBS.ByteString -> Either ClientError TextResponse
@@ -128,7 +129,7 @@ streamResponse :: ToJSON a => Client -> a -> (StreamEvent -> IO ()) -> IO (Eithe
 streamResponse (Client manager key) payload emit = case toJSON payload of
   Object fields -> protect $ do
     req <- requestFor key (Object (KM.insert "stream" (Bool True) fields))
-    readResponseStream readEventStream manager req emit
+    readResponseStream ((== Completed) . outcome) readEventStream manager req emit
   _ -> pure (Left (InvalidResponse "Expected a request object"))
 
 -- | Stream an existing response using its ID. To resume, supply the last
@@ -137,49 +138,53 @@ streamResponse (Client manager key) payload emit = case toJSON payload of
 retrieveResponseStream :: Client -> Text -> Responses.RetrieveOptions -> (StreamEvent -> IO ())
                        -> IO (Either ClientError OpenAI.Responses.API.Response)
 retrieveResponseStream client rid options =
-  streamOperation readEventStream client (Responses.Retrieve rid (streamOptions options))
+  streamOperation ((== Completed) . outcome) readEventStream client (Responses.Retrieve rid (streamOptions options))
 
 -- | Full stable events expose the created response ID and event cursor.
 streamTypedResponse :: Client -> R.CreateResponse -> (R.ResponseStreamEvent -> IO ())
                     -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
-streamTypedResponse client payload = streamOperation readTypedEventStream client
+streamTypedResponse client payload = streamOperation terminalCompleted readTypedEventStream client
   (R.Create payload { R.createResponseStream = Present (Just True) })
 
 retrieveTypedResponseStream :: Client -> Text -> R.RetrieveOptions -> (R.ResponseStreamEvent -> IO ())
                             -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
 retrieveTypedResponseStream client rid options =
-  streamOperation readTypedEventStream client (R.Retrieve rid (streamOptions options))
+  streamOperation terminalCompleted readTypedEventStream client (R.Retrieve rid (streamOptions options))
 
 streamBetaResponse :: Client -> R.BetaOptions -> R.BetaCreateResponse -> (R.BetaResponseStreamEvent -> IO ())
                    -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
-streamBetaResponse client beta payload = streamOperation readBetaEventStream client
+streamBetaResponse client beta payload = streamOperation terminalCompleted readBetaEventStream client
   (R.BetaCreate beta payload { R.betaCreateResponseStream = Present (Just True) })
 
 retrieveBetaResponseStream :: Client -> R.BetaOptions -> Text -> R.RetrieveOptions
                            -> (R.BetaResponseStreamEvent -> IO ())
                            -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
 retrieveBetaResponseStream client beta rid options =
-  streamOperation readBetaEventStream client (R.BetaRetrieve beta rid (streamOptions options))
+  streamOperation terminalCompleted readBetaEventStream client (R.BetaRetrieve beta rid (streamOptions options))
 
 streamOptions :: R.RetrieveOptions -> R.RetrieveOptions
 streamOptions options = options { R.stream = Present True }
 
-streamOperation :: (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+terminalCompleted :: R.Terminal response err -> Bool
+terminalCompleted (R.Finished _) = True
+terminalCompleted _ = False
+
+streamOperation :: (result -> Bool) -> (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
                 -> Client -> R.Request response wireEvent -> (event -> IO ()) -> IO (Either ClientError result)
-streamOperation reader (Client manager key) operation emit = protect $ do
+streamOperation completed reader (Client manager key) operation emit = protect $ do
   req <- typedRequest key "text/event-stream" (R.requestParts operation)
-  readResponseStream reader manager req emit
+  readResponseStream completed reader manager req emit
 
 readDetailedResponse :: FromJSON result => Manager -> Request -> IO (Either ClientError result)
-readDetailedResponse manager req = withClientResponse manager req $ \res readChunk -> do
+readDetailedResponse manager req = withClientResponse (const True) manager req $ \res readChunk -> do
   body <- readResponseBody (responseStatus res) readChunk
   pure $ if statusIsSuccessful (responseStatus res)
     then either (Left . InvalidResponse) Right (eitherDecode body)
     else Left (serviceError res body)
 
-readResponseStream :: (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+readResponseStream :: (result -> Bool) -> (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
                    -> Manager -> Request -> (event -> IO ()) -> IO (Either ClientError result)
-readResponseStream reader manager req emit = withClientResponse manager req $ \res readChunk ->
+readResponseStream completed reader manager req emit = withClientResponse completed manager req $ \res readChunk ->
   if statusIsSuccessful (responseStatus res)
     then either (Left . StreamFailure) Right <$> reader readChunk emit
     else do
@@ -195,17 +200,28 @@ readResponseBody status readChunk
   where
     readBody = LBS.fromChunks <$> brConsume readChunk
 
-withClientResponse :: Manager -> Request -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO a) -> IO a
-withClientResponse manager req use = mask $ \restore -> do
+withClientResponse :: (a -> Bool) -> Manager -> Request
+                   -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO (Either ClientError a))
+                   -> IO (Either ClientError a)
+withClientResponse completed manager req use = mask $ \restore -> do
   res <- transportIO (responseOpen req requestManager)
   let close = responseClose res
       readChunk = transportIO (readWithTimeout (brRead (responseBody res)))
-  -- Attempt release on both exits. Once delivery has failed, keep its
-  -- exception primary even if the manager's close hook also fails.
-  result <- onException (restore (use res readChunk)) (try close :: IO (Either SomeException ()))
-  transportIO close
+      observe = do
+        result <- use res readChunk
+        success <- evaluate (either (const False) completed result)
+        pure (result, success)
+  (result, success) <- onException (restore observe) (try close :: IO (Either SomeException ()))
+  if success then transportIO close
+             else catchJust secondaryFailure close (const (pure ()))
   pure result
   where
+    -- A synchronous close failure is secondary to an established failure.
+    -- Cancellation types registered under SomeAsyncException still escape.
+    secondaryFailure :: SomeException -> Maybe ()
+    secondaryFailure err = case fromException err :: Maybe SomeAsyncException of
+      Just _ -> Nothing
+      Nothing -> Just ()
     -- http-client can replay a write after losing the response on a reused
     -- connection. Keep the existing pool and hooks, but disable that retry.
     requestManager

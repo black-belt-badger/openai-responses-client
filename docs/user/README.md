@@ -119,6 +119,25 @@ Response resources are released on completion, read failure or caller
 cancellation. SSE stops after the first terminal event and releases the HTTP
 response even if the peer keeps its body open.
 
+The client attempts release once. An established service, decode or stream
+failure takes precedence over a secondary close-hook error. For SSE, the same
+rule preserves the server's failed or incomplete response and a terminal
+service-error event, including stable and beta outcomes carried in `Right`.
+The caller receives the original terminal payload. After a successful JSON
+call or a completed SSE terminal, an HTTP exception from cleanup produces
+`TransportError` and other hook exceptions propagate. A hook can record its
+own diagnostic before throwing. Cleanup never replays the request.
+
+If you cancel a worker while it is releasing a returned result, use
+`ThreadKilled` or a custom exception registered under `SomeAsyncException`
+with `asyncExceptionToException` and `asyncExceptionFromException`. These
+exceptions propagate during interruptible cleanup. The exception type
+determines precedence. A plain custom exception sent with `throwTo` has the
+same behavior as that exception thrown by the hook. It propagates after
+success and is discarded after an established failure or unsuccessful SSE
+terminal. If a callback already threw or was cancelled, its original exception
+remains primary during release.
+
 Across legacy, stable typed and beta SSE create and retrieve calls, an
 exception from your event callback propagates to the caller, including an
 HTTP exception from another request or asynchronous cancellation. Delivery

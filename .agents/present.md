@@ -15,3 +15,9 @@ frames as soon as the blank line arrives on an open connection.
 Pending delivery for #20, an interrupted HTTP error body preserves the status
 and any request ID supported by the public result. Detailed JSON and SSE calls
 return no service-error details for an incomplete body.
+
+Pending delivery for #21, HTTP cleanup preserves established failures, unsuccessful SSE
+terminals and caller exceptions. Registered custom cancellation
+propagates during interruptible release of a returned result. After success,
+a close-hook failure reaches the caller as described
+in the [user guide](../docs/user/README.md#http-timeouts-retries-and-cleanup).
