@@ -736,7 +736,7 @@ cleanupPrecedenceSpec = describe "HTTP cleanup failure precedence" $ do
             throwTo worker interrupt
             actual <- await "close interruption outcome" finished
             either (Left . fromException) (Right . void) actual `shouldBe` expected
-      success = Wai.responseLBS status200 [] successBody
+      success = Wai.responseLBS status200 [] (responseFixture "completed")
   it "propagates registered custom cancellation during release after failure" $
     checkCustom limited RegisteredStop (Left (Just RegisteredStop))
   it "preserves the service error when a plain custom exception interrupts release" $
