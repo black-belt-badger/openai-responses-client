@@ -1,16 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | A stable Responses WebSocket session. Callers own turn ordering and lane
+-- | A Responses WebSocket session. Callers own turn ordering and lane
 -- routing. An interrupted exchange is never submitted again by this module.
 module OpenAI.Responses.WebSocket
   ( ResponsesSocket, SocketError(..)
   , withResponsesWebSocket, withResponsesWebSocketUsing, withResponsesWebSocketOn
   , sendResponseEvent, receiveResponseEvent
+  , sendBetaResponseEvent, receiveBetaResponseEvent
   ) where
 
 import Control.Exception (Handler(..), IOException, SomeException, catches, mask, onException, try)
-import Data.Aeson (eitherDecode, encode)
+import Data.Aeson (FromJSON, ToJSON, eitherDecode, encode)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
@@ -86,8 +87,23 @@ withResponsesWebSocketOn connection key action = do
     options = WS.defaultConnectionOptions { WS.connectionStrictUnicode = True }
 
 sendResponseEvent :: ResponsesSocket -> R.ResponsesClientEvent -> IO (Either SocketError ())
-sendResponseEvent (ResponsesSocket connection) event
-  | R.ClientContentPartBufferAppend _ <- event
+sendResponseEvent socket event = sendEvent socket isAppend event
+  where
+    isAppend = case event of
+      R.ClientContentPartBufferAppend _ -> True
+      _ -> False
+
+-- | Send a beta command, including a tool-result injection, on the Responses socket.
+sendBetaResponseEvent :: ResponsesSocket -> R.BetaResponsesClientEvent -> IO (Either SocketError ())
+sendBetaResponseEvent socket event = sendEvent socket isAppend event
+  where
+    isAppend = case event of
+      R.BetaClientContentPartBufferAppend _ -> True
+      _ -> False
+
+sendEvent :: ToJSON event => ResponsesSocket -> Bool -> event -> IO (Either SocketError ())
+sendEvent (ResponsesSocket connection) isAppend event
+  | isAppend
   , not (LBS.null (LBS.drop (512 * 1024) payload)) =
       pure (Left (InvalidSocketMessage "Encoded content_part_buffer.append exceeds 512 KiB"))
   | otherwise = socketIO (WS.sendTextData connection payload)
@@ -97,7 +113,14 @@ sendResponseEvent (ResponsesSocket connection) event
 -- | Protocol errors from the server arrive as typed 'R.ServerError' events.
 -- A closed connection cannot produce a response or terminal event.
 receiveResponseEvent :: ResponsesSocket -> IO (Either SocketError R.ResponsesServerEvent)
-receiveResponseEvent (ResponsesSocket connection) = do
+receiveResponseEvent = receiveEvent
+
+-- | Decode beta acknowledgements and stream events using the pinned beta schema.
+receiveBetaResponseEvent :: ResponsesSocket -> IO (Either SocketError R.BetaResponsesServerEvent)
+receiveBetaResponseEvent = receiveEvent
+
+receiveEvent :: FromJSON event => ResponsesSocket -> IO (Either SocketError event)
+receiveEvent (ResponsesSocket connection) = do
   result <- socketIO (WS.receiveDataMessage connection)
   pure $ result >>= \message -> case message of
     WS.Text bytes _ -> either (Left . InvalidSocketMessage) Right (eitherDecode bytes)

@@ -27,3 +27,6 @@ JSON limit before writing an append command.
 
 Pending delivery for #28, detailed JSON and SSE HTTP errors redact fields
 that contain the configured bearer key before returning them to callers.
+
+Pending delivery for #30, the Client exposes typed beta WebSocket send and
+receive operations, including tool-result injection and its acknowledgements.
