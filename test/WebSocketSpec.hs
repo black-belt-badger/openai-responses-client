@@ -5,9 +5,12 @@ module WebSocketSpec (spec) where
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO, try)
-import Data.Aeson (Value, eitherDecode)
+import Control.Monad (forM_)
+import Data.Aeson (Value, eitherDecode, encode)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Network.Connection as Transport
 import qualified Network.Socket as TCP
 import qualified Network.WebSockets as WS
@@ -71,6 +74,29 @@ spec = describe "stable Responses WebSocket over loopback" $ do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket >>= (`shouldSatisfy` isInvalid)
       receiveResponseEvent socket `shouldReturn` Left (InvalidSocketMessage "Expected a WebSocket text message")
+  describe "encoded append size" $ do
+    it "sends a maximum checked audio chunk and rejects one extra raw byte at construction" $ do
+      let chunk size = R.bufferAppend "buf" (R.Present "lane.1") (BS.replicate size 255)
+      chunk (256 * 1024 + 1) `shouldBe` Nothing
+      record <- maybe (fail "maximum checked append was rejected") pure (chunk (256 * 1024))
+      let command = R.ClientContentPartBufferAppend record
+      LBS.length (encode command) `shouldSatisfy` (< 524288)
+      withPeer (\peer -> expectTextBytes peer command >> expectClose peer) $ \socket ->
+        sendResponseEvent socket command `shouldReturn` Right ()
+    it "sends unchecked appends one byte below and exactly at the encoded limit" $ do
+      let commands = map sizedAppend [524287, 524288]
+      map (LBS.length . encode) commands `shouldBe` [524287, 524288]
+      withPeer (\peer -> mapM_ (expectTextBytes peer) commands >> expectClose peer) $ \socket ->
+        forM_ commands $ \command -> sendResponseEvent socket command `shouldReturn` Right ()
+    it "rejects one byte over before writing and still sends a larger create on the same socket" $ do
+      let oversized = sizedAppend 524289
+          create = R.ClientCreate (laneCommand (T.replicate 524289 "a"))
+      LBS.length (encode oversized) `shouldBe` 524289
+      LBS.length (encode create) `shouldSatisfy` (> 524288)
+      withPeer (\peer -> expectTextBytes peer create >> expectClose peer) $ \socket -> do
+        rejected <- sendResponseEvent socket oversized
+        sendResponseEvent socket create `shouldReturn` Right ()
+        rejected `shouldBe` Left (InvalidSocketMessage "Encoded content_part_buffer.append exceeds 512 KiB")
   describe "managed lifetime" $ do
     let callerFailure problem = withManagedPeer disconnected $ \connect ->
           shouldThrow (withResponsesWebSocketUsing connect "fixture-key" (\_ -> throwIO problem))
@@ -116,6 +142,22 @@ spec = describe "stable Responses WebSocket over loopback" $ do
   where
     isInvalid (Left (InvalidSocketMessage _)) = True
     isInvalid _ = False
+
+-- Include UTF-8 and a JSON escape in the unchecked record. Only the ASCII
+-- padding contributes exactly one encoded byte per character.
+sizedAppend :: Int -> R.ResponsesClientEvent
+sizedAppend size = command (T.replicate (size - overhead) "A")
+  where
+    overhead = fromIntegral (LBS.length (encode (command "")))
+    command padding = R.ClientContentPartBufferAppend
+      (R.mkResponseContentPartBufferAppendEvent "buf" ("é\"" <> padding))
+
+expectTextBytes :: WS.Connection -> R.ResponsesClientEvent -> Expectation
+expectTextBytes peer command = do
+  message <- WS.receiveDataMessage peer
+  case message of
+    WS.Text bytes _ -> (bytes == encode command) `shouldBe` True
+    WS.Binary _ -> expectationFailure "expected a text frame"
 
 continuationPeer :: WS.Connection -> IO ()
 continuationPeer socket = do

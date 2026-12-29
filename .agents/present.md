@@ -21,3 +21,6 @@ terminals and caller exceptions. Registered custom cancellation
 propagates during interruptible release of a returned result. After success,
 a close-hook failure reaches the caller as described
 in the [user guide](../docs/user/README.md#http-timeouts-retries-and-cleanup).
+
+Pending delivery for #22, the WebSocket sender checks the 512 KiB encoded
+JSON limit before writing an append command.
