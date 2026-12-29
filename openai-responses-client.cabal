@@ -48,6 +48,7 @@ test-suite openai-responses-client-spec
   main-is: Spec.hs
   other-modules:
       ClientSpec
+      SseFixture
       StreamSpec
       TransportSpec
       WebSocketSpec

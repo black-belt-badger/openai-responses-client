@@ -9,7 +9,7 @@ import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Aeson.Types (Pair)
-import Data.ByteString.Builder (Builder)
+import Data.ByteString.Builder (Builder, byteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
@@ -21,6 +21,7 @@ import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 import OpenAI.Responses.Client
 import OpenAI.Responses.Stream (StreamError(Interrupted), StreamEvent(FunctionCallArgumentsDelta, OtherEvent, TextDelta))
+import SseFixture (frame, snapshot, terminalFrameBytes)
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -30,6 +31,7 @@ spec = do
   httpMatrixSpec
   httpSequenceSpec
   sseContinuationSpec
+  typedSseContinuationSpec
   transportRecoverySpec
 
 legacySpec :: Spec
@@ -49,11 +51,11 @@ legacySpec = describe "POST /v1/responses over a loopback socket" $ do
       runStreamWithTail completedFrame `shouldReturn`
         ([TextDelta "part"], Right (Response "resp_local" Completed []))
     it "routes multipart, repeated and unknown frames through the public callback" $ do
-      let frame = "data: {\"type\":\"response.function_call_arguments.delta\",\n"
+      let toolFrame = "data: {\"type\":\"response.function_call_arguments.delta\",\n"
                <> "data: \"item_id\":\"item_fn\",\"output_index\":1,\"sequence_number\":2,\"delta\":\"{}\"}\n\n"
           unknown = "data: {\"type\":\"response.future.event\",\"sequence_number\":3}\n\n"
           tool = FunctionCallArgumentsDelta (R.mkResponseFunctionCallArgumentsDeltaEvent "item_fn" 1 2 "{}")
-      runStreamWithTail (frame <> frame <> unknown <> completedFrame) `shouldReturn`
+      runStreamWithTail (toolFrame <> toolFrame <> unknown <> completedFrame) `shouldReturn`
         ([TextDelta "part", tool, tool, OtherEvent "response.future.event"], Right (Response "resp_local" Completed []))
     it "returns Interrupted on EOF after delivering the delta" $
       runStreamWithTail mempty `shouldReturn`
@@ -94,7 +96,7 @@ runStreamWithTail suffix = do
   pure (events, result)
 
 completedFrame :: Builder
-completedFrame = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_local\",\"status\":\"completed\",\"output\":[]}}\n\n"
+completedFrame = byteString (terminalFrameBytes "completed" "resp_local")
 
 runLoopback :: [Pair] -> Wai.Response -> (Client -> TextRequest -> IO a) -> IO a
 runLoopback extraFields response send =
@@ -408,9 +410,7 @@ sseContinuationSpec = describe "SSE cancellation and resume over loopback" $ do
       void (tryPutMVar disconnected (BS.null extra))
 
 resumeCompletion :: Builder
-resumeCompletion =
-  "data: {\"type\":\"response.completed\",\"sequence_number\":9,"
-  <> "\"response\":{\"id\":\"resp/resume\",\"status\":\"completed\",\"output\":[]}}\n\n"
+resumeCompletion = byteString (terminalFrameBytes "completed" "resp/resume")
 
 await :: String -> MVar a -> IO a
 await label signal = do
@@ -594,4 +594,80 @@ checkStalledConnection prefix firstCall = do
 sseHeaders, provisionalFrame, terminalFrame :: ByteString
 sseHeaders = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
 provisionalFrame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n"
-terminalFrame = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_local\",\"status\":\"completed\",\"output\":[]}}\n\n"
+terminalFrame = terminalFrameBytes "completed" "resp_local"
+
+typedSseContinuationSpec :: Spec
+typedSseContinuationSpec = describe "pinned typed SSE over loopback" $ do
+  it "resumes a stable text stream using the ID and cursor observed by the public callback" $
+    checkTypedResume [] Nothing
+      (\client emit -> streamTypedResponse client (R.textCreate "fixture-model" "hello") emit)
+      retrieveTypedResponseStream R.eventSequence stableId (fmap R.responseId . stableFinished)
+  it "resumes beta SSE using beta routing and preserves agent metadata" $
+    checkTypedResume [("beta", Just "true")] (Just "responses_multi_agent=v1")
+      (\client emit -> streamBetaResponse client R.MultiAgentV1 betaCreate emit)
+      (\client -> retrieveBetaResponseStream client R.MultiAgentV1)
+      R.betaEventSequence betaId (fmap R.betaResponseId . betaFinished)
+  where
+    betaCreate = R.mkBetaCreateResponse
+      { R.betaCreateResponseModel = R.Present "fixture-model"
+      , R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hello") }
+    stableId (R.StreamCreated event) = Just (R.responseId (R.responseCreatedEventResponse event))
+    stableId _ = Nothing
+    betaId (R.BetaStreamCreated event) = Just (R.betaResponseId (R.betaResponseCreatedEventResponse event))
+    betaId _ = Nothing
+    stableFinished (R.Finished response) = Just response
+    stableFinished _ = Nothing
+    betaFinished (R.Finished response) = Just response
+    betaFinished _ = Nothing
+
+checkTypedResume :: (Eq result, Show result, ToJSON event)
+                 => Query -> Maybe ByteString
+                 -> (Client -> (event -> IO ()) -> IO (Either ClientError result))
+                 -> (Client -> Text -> R.RetrieveOptions -> (event -> IO ()) -> IO (Either ClientError result))
+                 -> (event -> Maybe Integer) -> (event -> Maybe Text) -> (result -> Maybe Text) -> Expectation
+checkTypedResume routing betaHeader start resume sequenceOf idOf finishedId = do
+  requests <- newIORef []
+  initialEvents <- newIORef []
+  resumedEvents <- newIORef []
+  let origin = "/v1/responses"
+      target = origin <> "/resp%2Fobserved"
+      checkpointQuery = routing ++ [("stream", Just "true"), ("starting_after", Just "7")]
+      app req respond = do
+        body <- Wai.strictRequestBody req
+        let actual = (Wai.requestMethod req, Wai.rawPathInfo req, Wai.queryString req)
+            headers = Wai.requestHeaders req
+            validHeaders = lookup hAuthorization headers == Just "Bearer fixture-key"
+              && lookup hAccept headers == Just "text/event-stream"
+              && lookup "OpenAI-Beta" headers == betaHeader
+            validCreate = actual == (methodPost, origin, routing)
+              && decode body == Just (object ["model" .= String "fixture-model", "input" .= String "hello", "stream" .= True])
+            validResume = actual == (methodGet, target, checkpointQuery) && LBS.null body
+        modifyIORef' requests (actual :)
+        respond $ if validHeaders && (validCreate || validResume)
+          then Wai.responseLBS status200 [(hContentType, "text/event-stream")]
+            (LBS.fromStrict (if validCreate then created <> frame (textEvent "7" "first") else frame (textEvent "8" "second") <> terminal))
+          else unexpectedStreamRequest
+      streamState events = \event -> modifyIORef' events (event :)
+      created = frame ("{\"type\":\"response.created\",\"sequence_number\":1,\"response\":"
+        <> snapshot "resp/observed" ",\"status\":\"in_progress\",\"incomplete_details\":null" <> "}")
+      textEvent sequenceNumber fragment =
+        ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> sequenceNumber
+         <> ",\"item_id\":\"item_text\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\""
+         <> fragment <> "\"" <> maybe "" (const ",\"agent\":{\"agent_name\":\"fixture\"}") betaHeader <> "}")
+      terminal = terminalFrameBytes "completed" "resp/observed"
+  withLoopbackClient app $ \client -> do
+    start client (streamState initialEvents) `shouldReturn` Left (StreamFailure Interrupted)
+    events <- reverse <$> readIORef initialEvents
+    (rid, cursor) <- case events of
+      [opening, text] -> case (idOf opening, sequenceOf text) of
+        (Just observedId, Just observedCursor) -> pure (observedId, observedCursor)
+        _ -> fail "the callback must retain the response ID and the last text sequence"
+      _ -> fail "expected created and text delta events before EOF"
+    (rid, cursor) `shouldBe` ("resp/observed", 7)
+    resumed <- resume client rid R.retrieveDefaults { R.startingAfter = R.Present cursor } (streamState resumedEvents)
+    (finishedId <$> resumed) `shouldBe` Right (Just rid)
+    suffix <- readIORef resumedEvents
+    map sequenceOf suffix `shouldBe` [Just 8]
+    map (Just . toJSON) suffix `shouldBe` [decode (LBS.fromStrict (textEvent "8" "second"))]
+  (reverse <$> readIORef requests) `shouldReturn`
+    [(methodPost, origin, routing), (methodGet, target, checkpointQuery)]

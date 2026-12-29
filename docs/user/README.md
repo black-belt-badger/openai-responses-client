@@ -41,12 +41,26 @@ Cancelling the thread running an SSE call closes its in-flight HTTP response.
 Use the separate Responses cancel operation to request cancellation of a
 background response on the server.
 
-For an existing response ID, call `retrieveResponseStream` with
+Use `streamTypedResponse` to receive the pinned stable event types.
+A `R.StreamCreated` carries the response ID in
+`R.responseId (R.responseCreatedEventResponse event)`.
+For each processed event, `R.eventSequence` can supply the next checkpoint,
+including for text and refusal deltas. Keep the ID and the last processed
+sequence together. Call `retrieveTypedResponseStream` with that ID and
 `R.retrieveDefaults { R.startingAfter = R.Present lastSequence }` to request
-events strictly after a known checkpoint. The client sets `stream=true` on
-the GET. Typed tool deltas carry their sequence number. The caller supplies
-the response ID and checkpoint and decides when to resume. EOF before a
-terminal event still returns `StreamFailure Interrupted`.
+events strictly after the checkpoint. The GET sets `stream=true`.
+
+For beta SSE, pass `R.Beta` or `R.MultiAgentV1` to `streamBetaResponse` and
+`retrieveBetaResponseStream`. These callbacks receive beta events. Read the
+ID from `R.BetaStreamCreated` and the cursor from `R.betaEventSequence`.
+Both typed clients return the pinned terminal result, including partial,
+unsuccessful and service-error outcomes.
+
+The caller decides when to resume. EOF before a terminal event returns
+`StreamFailure Interrupted`. The legacy `streamResponse` and
+`retrieveResponseStream` functions keep their projected event and response
+types. They validate terminal frames against the pinned wire schema before
+projecting the outcome.
 
 ## Responses WebSocket sessions
 

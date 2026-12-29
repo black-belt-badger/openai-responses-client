@@ -2,6 +2,8 @@
 module OpenAI.Responses.Client
   ( Client, newClient, newClientWithManager, createResponse, createDetailed
   , executeResponseRequest
+  , streamTypedResponse, retrieveTypedResponseStream
+  , streamBetaResponse, retrieveBetaResponseStream
   , streamResponse, retrieveResponseStream, ClientError(..), decodeResponse ) where
 
 import Control.Exception (catch, throwIO)
@@ -20,6 +22,7 @@ import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (methodGet, methodPost, methodDelete, urlEncode)
 import Network.HTTP.Types.Status (Status, statusCode, statusIsSuccessful)
 import OpenAI.Responses (Optional(Present))
+import qualified OpenAI.Responses as R
 import qualified OpenAI.Responses.HTTP as Responses
 import OpenAI.Responses.API
 import OpenAI.Responses.Stream
@@ -117,7 +120,7 @@ streamResponse :: ToJSON a => Client -> a -> (StreamEvent -> IO ()) -> IO (Eithe
 streamResponse (Client manager key) payload emit = case toJSON payload of
   Object fields -> protect $ do
     req <- requestFor key (Object (KM.insert "stream" (Bool True) fields))
-    readResponseStream manager req emit
+    readResponseStream readEventStream manager req emit
   _ -> pure (Left (InvalidResponse "Expected a request object"))
 
 -- | Stream an existing response using its ID. To resume, supply the last
@@ -125,10 +128,39 @@ streamResponse (Client manager key) payload emit = case toJSON payload of
 -- events strictly after that cursor. Each call makes one retrieval request.
 retrieveResponseStream :: Client -> Text -> Responses.RetrieveOptions -> (StreamEvent -> IO ())
                        -> IO (Either ClientError OpenAI.Responses.API.Response)
-retrieveResponseStream (Client manager key) rid options emit = protect $ do
-  let request = Responses.Retrieve rid options { Responses.stream = Present True }
-  req <- typedRequest key "text/event-stream" (Responses.requestParts request)
-  readResponseStream manager req emit
+retrieveResponseStream client rid options =
+  streamOperation readEventStream client (Responses.Retrieve rid (streamOptions options))
+
+-- | Full stable events expose the created response ID and event cursor.
+streamTypedResponse :: Client -> R.CreateResponse -> (R.ResponseStreamEvent -> IO ())
+                    -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
+streamTypedResponse client payload = streamOperation readTypedEventStream client
+  (R.Create payload { R.createResponseStream = Present (Just True) })
+
+retrieveTypedResponseStream :: Client -> Text -> R.RetrieveOptions -> (R.ResponseStreamEvent -> IO ())
+                            -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
+retrieveTypedResponseStream client rid options =
+  streamOperation readTypedEventStream client (R.Retrieve rid (streamOptions options))
+
+streamBetaResponse :: Client -> R.BetaOptions -> R.BetaCreateResponse -> (R.BetaResponseStreamEvent -> IO ())
+                   -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
+streamBetaResponse client beta payload = streamOperation readBetaEventStream client
+  (R.BetaCreate beta payload { R.betaCreateResponseStream = Present (Just True) })
+
+retrieveBetaResponseStream :: Client -> R.BetaOptions -> Text -> R.RetrieveOptions
+                           -> (R.BetaResponseStreamEvent -> IO ())
+                           -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
+retrieveBetaResponseStream client beta rid options =
+  streamOperation readBetaEventStream client (R.BetaRetrieve beta rid (streamOptions options))
+
+streamOptions :: R.RetrieveOptions -> R.RetrieveOptions
+streamOptions options = options { R.stream = Present True }
+
+streamOperation :: (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+                -> Client -> R.Request response wireEvent -> (event -> IO ()) -> IO (Either ClientError result)
+streamOperation reader (Client manager key) operation emit = protect $ do
+  req <- typedRequest key "text/event-stream" (R.requestParts operation)
+  readResponseStream reader manager req emit
 
 readDetailedResponse :: FromJSON result => Manager -> Request -> IO (Either ClientError result)
 readDetailedResponse manager req = withClientResponse manager req $ \res readChunk -> do
@@ -137,11 +169,11 @@ readDetailedResponse manager req = withClientResponse manager req $ \res readChu
     then either (Left . InvalidResponse) Right (eitherDecode body)
     else Left (serviceError res body)
 
-readResponseStream :: Manager -> Request -> (StreamEvent -> IO ())
-                   -> IO (Either ClientError OpenAI.Responses.API.Response)
-readResponseStream manager req emit = withClientResponse manager req $ \res readChunk ->
+readResponseStream :: (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+                   -> Manager -> Request -> (event -> IO ()) -> IO (Either ClientError result)
+readResponseStream reader manager req emit = withClientResponse manager req $ \res readChunk ->
   if statusIsSuccessful (responseStatus res)
-    then either (Left . StreamFailure) Right <$> readEventStream readChunk emit
+    then either (Left . StreamFailure) Right <$> reader readChunk emit
     else do
       body <- LBS.fromChunks <$> brConsume readChunk
       pure (Left (serviceError res body))
