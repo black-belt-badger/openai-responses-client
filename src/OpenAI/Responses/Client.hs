@@ -6,7 +6,8 @@ module OpenAI.Responses.Client
   , streamBetaResponse, retrieveBetaResponseStream
   , streamResponse, retrieveResponseStream, ClientError(..), decodeResponse ) where
 
-import Control.Exception (Exception, SomeException, catch, mask, onException, throwIO, try)
+import Control.Exception (Exception, SomeAsyncException, SomeException, catch, catchJust,
+                          evaluate, fromException, mask, onException, throwIO, try)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
@@ -195,17 +196,26 @@ readResponseBody status readChunk
   where
     readBody = LBS.fromChunks <$> brConsume readChunk
 
-withClientResponse :: Manager -> Request -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO a) -> IO a
+withClientResponse :: Manager -> Request
+                   -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO (Either ClientError a))
+                   -> IO (Either ClientError a)
 withClientResponse manager req use = mask $ \restore -> do
   res <- transportIO (responseOpen req requestManager)
   let close = responseClose res
       readChunk = transportIO (readWithTimeout (brRead (responseBody res)))
-  -- Attempt release on both exits. Once delivery has failed, keep its
-  -- exception primary even if the manager's close hook also fails.
-  result <- onException (restore (use res readChunk)) (try close :: IO (Either SomeException ()))
-  transportIO close
+  -- Force the outcome while the exception path still owns release.
+  result <- onException (restore (use res readChunk >>= evaluate)) (try close :: IO (Either SomeException ()))
+  case result of
+    Left _ -> catchJust secondaryFailure close (const (pure ()))
+    Right _ -> transportIO close
   pure result
   where
+    -- A synchronous close failure is secondary to an established Left.
+    -- Cancellation delivered during interruptible cleanup must still escape.
+    secondaryFailure :: SomeException -> Maybe ()
+    secondaryFailure err = case fromException err :: Maybe SomeAsyncException of
+      Just _ -> Nothing
+      Nothing -> Just ()
     -- http-client can replay a write after losing the response on a reused
     -- connection. Keep the existing pool and hooks, but disable that retry.
     requestManager

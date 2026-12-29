@@ -119,6 +119,14 @@ Response resources are released on completion, read failure or caller
 cancellation. SSE stops after the first terminal event and releases the HTTP
 response even if the peer keeps its body open.
 
+The client attempts response release once. If an operation already returned a
+service, decode or stream error, the caller receives that error. A synchronous
+exception from the close hook is discarded as secondary. A caller that needs
+that diagnostic can record it in its own manager hook. Cancellation delivered
+during release of a returned result still propagates. After success, an HTTP
+exception from release produces `TransportError`. Other hook exceptions
+propagate to the caller. A cleanup failure never triggers another request.
+
 Across legacy, stable typed and beta SSE create and retrieve calls, an
 exception from your event callback propagates to the caller, including an
 HTTP exception from another request or asynchronous cancellation. Delivery

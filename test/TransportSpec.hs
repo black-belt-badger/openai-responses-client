@@ -36,6 +36,7 @@ spec = do
   transportRecoverySpec
   httpErrorBodySpec
   callbackFailureSpec
+  cleanupPrecedenceSpec
   framingSpec
 
 legacySpec :: Spec
@@ -656,15 +657,7 @@ callbackFailureSpec = describe "SSE callback exception ownership" $
       check HTTP.defaultManagerSettings call $ \run -> do
         entered <- newEmptyMVar
         blocked <- newEmptyMVar
-        finished <- newEmptyMVar
-        bracket (forkFinally (run (void (tryPutMVar entered ()) >> takeMVar blocked))
-                   (void . tryPutMVar finished)) killThread $ \worker -> do
-          await "callback entry" entered
-          killThread worker
-          workerResult <- await "callback cancellation" finished
-          case workerResult of
-            Left ex -> shouldBe (fromException ex) (Just ThreadKilled)
-            Right _ -> expectationFailure "stream returned after callback cancellation"
+        cancelAfterEntry entered (run (void (tryPutMVar entered ()) >> takeMVar blocked))
   where
     delta seqNo = frame ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> seqNo
       <> ",\"item_id\":\"item\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\"part\"}")
@@ -678,6 +671,82 @@ callbackFailureSpec = describe "SSE callback exception ownership" $
       delivered <- newIORef (0 :: Int)
       _ <- assertion (\action -> call client (modifyIORef' delivered (+1) >> action))
       shouldReturn (readIORef delivered) 1
+
+cleanupPrecedenceSpec :: Spec
+cleanupPrecedenceSpec = describe "HTTP cleanup failure precedence" $ do
+  let limited = Wai.responseLBS status429 [("x-request-id", "req_cleanup")]
+        "{\"error\":{\"message\":\"slow down\"}}"
+      apiError = ApiError 429 (Just "req_cleanup") (Just (ServiceError Nothing "slow down"))
+      cleanupError = HTTP.InvalidUrlException "close-hook" "secondary"
+      failingClose = throwIO cleanupError
+      streamBody bytes = Wai.responseLBS status200 [(hContentType, "text/event-stream")] (LBS.fromStrict bytes)
+      event = frame "{\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"item\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\"part\"}"
+      noEvent = expectationFailure "unexpected SSE callback"
+  it "keeps the typed service error and request ID" $
+    withCloseHook limited failingClose $ \client ->
+      executeResponseRequest client (R.Create (R.textCreate "m" "hi")) `shouldReturn` Left apiError
+  it "reports an HTTP cleanup failure after JSON success" $
+    withCloseHook (Wai.responseLBS status200 [] successBody) failingClose $ \client ->
+      createResponse client textRequest `shouldReturn` Left TransportError
+  it "keeps the service error when a custom hook throws an IO exception" $
+    withCloseHook limited (throwIO (userError "close failed")) $ \client ->
+      createDetailed client textRequest `shouldReturn` Left apiError
+  it "propagates a custom hook's IO exception after success" $
+    withCloseHook (Wai.responseLBS status200 [] successBody) (throwIO (userError "close failed")) $ \client ->
+      createResponse client textRequest `shouldThrow` (== userError "close failed")
+  it "propagates cancellation arriving during release of a service failure" $ do
+    entered <- newEmptyMVar
+    blocked <- newEmptyMVar
+    withCloseHook limited (void (tryPutMVar entered ()) >> takeMVar blocked) $ \client ->
+      cancelAfterEntry entered (createDetailed client textRequest)
+  forM_ sseRoutes $ \(label, call) -> describe label $ do
+    it "keeps the interrupted-stream result on clean EOF without a terminal" $
+      withCloseHook (streamBody "") failingClose $ \client ->
+        call client noEvent `shouldReturn` Left (StreamFailure Interrupted)
+    it "reports the cleanup failure after a successful terminal" $
+      withCloseHook (streamBody terminalFrame) failingClose $ \client ->
+        call client noEvent `shouldReturn` Left TransportError
+    it "preserves the caller's HTTP exception when cleanup throws" $
+      withCloseHook (streamBody event) failingClose $ \client ->
+        call client (throwIO (HTTP.InvalidUrlException "caller" "primary")) `shouldThrow` \err ->
+          case err of
+            HTTP.InvalidUrlException url reason -> (url, reason) == ("caller", "primary")
+            _ -> False
+    it "preserves caller cancellation when cleanup throws" $ do
+      entered <- newEmptyMVar
+      blocked <- newEmptyMVar
+      withCloseHook (streamBody event) failingClose $ \client ->
+        cancelAfterEntry entered (call client (void (tryPutMVar entered ()) >> takeMVar blocked))
+
+-- Count the actual peer request and forward each release to the real close
+-- before injecting the secondary failure.
+withCloseHook :: Wai.Response -> IO () -> (Client -> Expectation) -> Expectation
+withCloseHook response afterClose check = do
+  requests <- newIORef (0 :: Int)
+  releases <- newIORef (0 :: Int)
+  let app req respond = do
+        void (Wai.strictRequestBody req)
+        modifyIORef' requests (+ 1)
+        respond response
+      settings = HTTP.defaultManagerSettings { HTTP.managerModifyResponse = \res ->
+        pure res { Internal.responseClose' = Internal.ResponseClose $ do
+                     HTTP.responseClose res
+                     modifyIORef' releases (+ 1)
+                     afterClose } }
+  timeout 5000000 (withLoopbackSettings settings app check) `shouldReturn` Just ()
+  readIORef requests `shouldReturn` 1
+  readIORef releases `shouldReturn` 1
+
+cancelAfterEntry :: MVar () -> IO a -> Expectation
+cancelAfterEntry entered action = do
+  finished <- newEmptyMVar
+  bracket (forkFinally action (void . tryPutMVar finished)) killThread $ \worker -> do
+    await "cancellation point" entered
+    killThread worker
+    result <- await "worker cancellation" finished
+    case result of
+      Left ex -> fromException ex `shouldBe` Just ThreadKilled
+      Right _ -> expectationFailure "cancelled operation returned a result"
 
 checkStalledConnection :: ByteString -> (Client -> Expectation) -> Expectation
 checkStalledConnection = checkStalledWith HTTP.defaultManagerSettings
