@@ -62,6 +62,10 @@ The caller decides when to resume. EOF before a terminal event returns
 types. They validate terminal frames against the pinned wire schema before
 projecting the outcome.
 
+The SSE readers accept one leading UTF-8 BOM and LF, CRLF or CR line endings.
+A blank line dispatches the event even when the connection stays open.
+An unfinished frame at EOF still reports interruption.
+
 ## Responses WebSocket sessions
 
 Use `OpenAI.Responses.WebSocket.withResponsesWebSocket` with an API key to

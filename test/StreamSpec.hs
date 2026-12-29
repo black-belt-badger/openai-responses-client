@@ -21,6 +21,36 @@ spec = do
       pure (observed == ([TextDelta "żółć"], Right (Response "r" Completed [])))
   it "handles a split at every byte" $
     run (chunks (repeat 1) transcript) `shouldReturn` ([TextDelta "żółć"], Right (Response "r" Completed []))
+  describe "SSE wire framing" $ do
+    let bom = "\xef\xbb\xbf"
+        notice = frame "{\"type\":\"response.output_text.delta\",\"delta\":\"first\"}"
+        finish = terminalFrameBytes "completed" "r"
+        result = Right (Response "r" Completed [])
+        errorFrame = frame "{\"type\":\"error\",\"code\":\"server_error\",\"param\":null,\"sequence_number\":1,\"message\":\"try later\"}"
+    it "preserves a first error after a fragmented BOM" $
+      run (chunks (repeat 1) (bom <> errorFrame <> finish)) `shouldReturn`
+        ([], Left (ServiceEvent (ServiceError (Just "server_error") "try later")))
+    it "skips exactly one BOM and only at stream start" $ do
+      run [bom <> bom <> notice <> finish] `shouldReturn` ([], result)
+      run [notice <> bom <> notice <> finish] `shouldReturn` ([TextDelta "first"], result)
+    it "delivers repeated events with every delimiter and BOM split at byte boundaries" $
+      forM_ ["\r", "\n", "\r\n"] $ \ending -> do
+        let body = BS.intercalate ending (BS.split 10 (notice <> notice <> finish))
+        run (chunks (repeat 1) (bom <> body)) `shouldReturn` ([TextDelta "first", TextDelta "first"], result)
+    it "dispatches each CR-only frame before pulling again" $ do
+      emitted <- newIORef []
+      inputs <- newIORef [notice, finish]
+      let pull = do
+            remaining <- readIORef inputs
+            case remaining of
+              first:rest -> do
+                writeIORef inputs rest
+                if null rest then readIORef emitted `shouldReturn` [TextDelta "first"] else pure ()
+                pure (BS.map (\w -> if w == 10 then 13 else w) first)
+              [] -> fail "reader pulled past the complete terminal frame"
+      readEventStream pull (\e -> modifyIORef' emitted (e:)) `shouldReturn` result
+    it "keeps a CR-terminated data line provisional without a blank line" $
+      run [BS.takeWhile (/= 10) finish <> "\r"] `shouldReturn` ([], Left Interrupted)
   it "keeps partial text provisional after disconnect" $
     run [delta] `shouldReturn` ([TextDelta "żółć"], Left Interrupted)
   it "handles an incomplete terminal" $
