@@ -13,7 +13,9 @@ import Data.Aeson.Types (Pair)
 import Data.ByteString.Builder (Builder, byteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.List (isInfixOf)
 import Data.Text (Text)
+import qualified Data.Text.Encoding as TE
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.Internal as Internal
 import Network.HTTP.Types
@@ -495,6 +497,23 @@ transportRecoverySpec = describe "HTTP transport failures over loopback" $ do
       createDetailed client textRequest `shouldReturn`
         Left (ApiError 429 (Just "req_limited") (Just (ServiceError (Just "rate_limit_exceeded") "try later")))
     readIORef requests `shouldReturn` 1
+  it "redacts a reflected bearer key while retaining the 429 and request ID" $ do
+    requests <- newIORef (0 :: Int)
+    let app req respond = do
+          _ <- Wai.strictRequestBody req
+          modifyIORef' requests (+ 1)
+          let auth = lookup hAuthorization (Wai.requestHeaders req)
+          case auth of
+            Just header | header == "Bearer fixture-key" ->
+              respond (Wai.responseLBS status429 [("x-request-id", "req_limited")]
+                (encode (object ["error" .= object
+                  ["code" .= String "rate_limit_exceeded", "message" .= TE.decodeUtf8 header]])))
+            _ -> respond (Wai.responseLBS status400 [] "missing fixture credential")
+    result <- withLoopbackClient app (\client -> createDetailed client textRequest)
+    show result `shouldNotSatisfy` isInfixOf "fixture-key"
+    result `shouldBe` Left (ApiError 429 (Just "req_limited")
+      (Just (ServiceError (Just "rate_limit_exceeded") "")))
+    readIORef requests `shouldReturn` 1
   it "times out waiting for response headers, closes the connection and lets the next call succeed" $
     checkStalledConnection "" $ \client ->
       createDetailed client textRequest `shouldReturn` Left TransportError
@@ -632,6 +651,11 @@ httpErrorBodySpec = describe "HTTP error body precedence over loopback" $
         partial = "HTTP/1.1 429 Too Many Requests\r\nx-request-id: req_limited\r\nContent-Length: 1024\r\n\r\n" <> envelope
     it "decodes a complete service error" $
       check (complete (LBS.fromStrict envelope)) (expected (Just (ServiceError Nothing "slow down")))
+    it "omits a reflected key in the request ID and decoded service code" $
+      check (Wai.responseLBS status429 [("x-request-id", "req-fixture-key")]
+        "{\"error\":{\"code\":\"fixture-\\u006bey\",\"message\":\"slow down\"}}")
+        (if label == "legacy create" then HttpError 429
+         else ApiError 429 Nothing (Just (ServiceError Nothing "slow down")))
     it "retains headers on malformed JSON" $
       check (complete "{") (expected Nothing)
     it "retains headers after premature EOF" $

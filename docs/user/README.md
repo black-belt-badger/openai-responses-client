@@ -113,7 +113,10 @@ SSE callback is outside the read timeout. A transport failure before headers
 or while reading a successful response returns `TransportError`. After a non-success status arrives, an
 interrupted body read preserves that status. Detailed JSON and SSE calls
 return `ApiError status requestId Nothing`, retaining the request ID when
-present. A malformed error body also has no decoded service error. The legacy
+present and safe to display. If a peer reflects the configured bearer key in an
+HTTP error, the client omits each affected request ID or service code and
+clears an affected service message before returning the error. Other fields
+retain their original values. A malformed error body also has no decoded service error. The legacy
 `createResponse` call reports only `HttpError status`.
 
 The client disables the HTTP manager's automatic replay for mutations,
