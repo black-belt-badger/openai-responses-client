@@ -76,6 +76,14 @@ open a TLS session at `wss://api.openai.com/v1/responses`. Send an
 `R.terminal (R.asStreamEvent (R.socketPayload event))` to distinguish a
 terminal result from a provisional event.
 
+For beta sessions, use the same connection and bearer-authenticated upgrade.
+Send `R.BetaClientInject` with `sendBetaResponseEvent`, supplying the response
+ID and tool results with their original call IDs. Read each acknowledgement
+with `receiveBetaResponseEvent`. Handle `R.BetaServerInjectCreated` and
+`R.BetaServerInjectFailed` as protocol events. The failed acknowledgement
+carries the rejected input and service error. The beta sender enforces the
+same encoded append limit as the stable sender.
+
 When a completed response contains a function call, build the next
 `response.create` with `R.socketContinueFunction`, the prior response, the
 call, and the function's output. Set the lane and any per-turn options

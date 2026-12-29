@@ -6,7 +6,7 @@ import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO, try)
 import Control.Monad (forM_)
-import Data.Aeson (Value, eitherDecode, encode)
+import Data.Aeson (Value, eitherDecode, encode, toJSON)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Text (Text)
@@ -22,7 +22,7 @@ import System.Timeout (timeout)
 import Test.Hspec (Expectation, Spec, describe, expectationFailure, it, shouldThrow, shouldBe, shouldReturn, shouldSatisfy)
 
 spec :: Spec
-spec = describe "stable Responses WebSocket over loopback" $ do
+spec = describe "Responses WebSocket over loopback" $ do
   it "continues on the same socket and lane with the response ID and function result" $
     withPeer continuationPeer $ \socket -> do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
@@ -74,6 +74,38 @@ spec = describe "stable Responses WebSocket over loopback" $ do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket >>= (`shouldSatisfy` isInvalid)
       receiveResponseEvent socket `shouldReturn` Left (InvalidSocketMessage "Expected a WebSocket text message")
+  it "injects beta function outputs and receives created and failed acknowledgements" $
+    withPeer betaInjectionPeer $ \socket -> do
+      let inject rid = R.BetaClientInject (R.mkBetaResponseInjectEvent rid [R.BetaInjectFunctionCallOutput output])
+          output = (R.mkBetaFunctionCallOutputItemParam (R.BetaFunctionCallOutputItemParamOutputText "42"))
+            { R.betaFunctionCallOutputItemParamCallId = R.Present (Just "call_1") }
+      sendBetaResponseEvent socket (inject "resp_A") `shouldReturn` Right ()
+      created <- receiveBetaResponseEvent socket
+      case created of
+        Right (R.BetaServerInjectCreated ack) -> do
+          R.betaResponseInjectCreatedEventResponseId ack `shouldBe` "resp_A"
+          R.betaResponseInjectCreatedEventSequenceNumber ack `shouldBe` 7
+          R.betaResponseInjectCreatedEventStreamId ack `shouldBe` R.Present "lane.1"
+        other -> expectationFailure ("expected inject.created, got " ++ show other)
+      sendBetaResponseEvent socket (inject "resp_missing") `shouldReturn` Right ()
+      failed <- receiveBetaResponseEvent socket
+      case failed of
+        Right (R.BetaServerInjectFailed ack) -> do
+          R.betaResponseInjectFailedEventResponseId ack `shouldBe` "resp_missing"
+          R.betaResponseInjectFailedEventSequenceNumber ack `shouldBe` 8
+          R.betaResponseInjectFailedEventStreamId ack `shouldBe` R.Present "lane.1"
+          R.betaResponseInjectFailedEventInput ack `shouldBe` [toJSON output]
+          let err = R.betaResponseInjectFailedEventError ack
+          R.betaResponseInjectFailedEventErrorCode err `shouldBe` R.BetaResponseInjectFailedEventErrorCodeResponseNotFound
+          R.betaResponseInjectFailedEventErrorMessage err `shouldBe` "Unknown response"
+        other -> expectationFailure ("expected inject.failed, got " ++ show other)
+  it "rejects an oversized beta append before writing and accepts the boundary on the same socket" $ do
+    let cmd count = R.BetaClientContentPartBufferAppend (R.mkResponseContentPartBufferAppendEvent "buf" (T.replicate count "x"))
+        padding = 524288 - fromIntegral (LBS.length (encode (cmd 0)))
+    withPeer (\peer -> expectCommand peer (encode (cmd padding)) >> expectClose peer) $ \socket -> do
+      sendBetaResponseEvent socket (cmd (padding + 1)) `shouldReturn`
+        Left (InvalidSocketMessage "Encoded content_part_buffer.append exceeds 512 KiB")
+      sendBetaResponseEvent socket (cmd padding) `shouldReturn` Right ()
   describe "encoded append size" $ do
     it "sends a maximum checked audio chunk and rejects one extra raw byte at construction" $ do
       let chunk size = R.bufferAppend "buf" (R.Present "lane.1") (BS.replicate size 255)
@@ -167,6 +199,17 @@ continuationPeer socket = do
   WS.sendTextData socket (terminalWire "2" "resp_D" "[]")
   expectClose socket
 
+betaInjectionPeer :: WS.Connection -> Expectation
+betaInjectionPeer peer = do
+  let input = "[{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"42\"}]"
+      injection rid = "{\"type\":\"response.inject\",\"response_id\":\"" <> rid <> "\",\"input\":" <> input <> "}"
+  expectCommand peer (injection "resp_A")
+  WS.sendTextData peer ("{\"type\":\"response.inject.created\",\"response_id\":\"resp_A\",\"sequence_number\":7,\"stream_id\":\"lane.1\"}" :: LBS.ByteString)
+  expectCommand peer (injection "resp_missing")
+  WS.sendTextData peer ("{\"type\":\"response.inject.failed\",\"response_id\":\"resp_missing\",\"sequence_number\":8,\"stream_id\":\"lane.1\",\"input\":" <> input <>
+    ",\"error\":{\"code\":\"response_not_found\",\"message\":\"Unknown response\"}}")
+  expectClose peer
+
 errorPeer :: WS.Connection -> IO ()
 errorPeer socket = do
   expectCommand socket errorRequest
@@ -195,9 +238,11 @@ invalidPeer socket = do
 
 expectCommand :: WS.Connection -> LBS.ByteString -> Expectation
 expectCommand socket expected = do
-  actual <- WS.receiveData socket
   wanted <- either fail pure (eitherDecode expected :: Either String Value)
-  eitherDecode actual `shouldBe` Right wanted
+  message <- WS.receiveDataMessage socket
+  case message of
+    WS.Text actual _ -> eitherDecode actual `shouldBe` Right wanted
+    WS.Binary _ -> expectationFailure "expected a JSON text frame"
 
 expectClose :: WS.Connection -> Expectation
 expectClose socket = do
