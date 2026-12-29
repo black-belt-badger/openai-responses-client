@@ -102,3 +102,10 @@ by the server, so reconcile its outcome before sending another create.
 Response resources are released on completion, read failure or caller
 cancellation. SSE stops after the first terminal event and releases the HTTP
 response even if the peer keeps its body open.
+
+Across legacy, stable typed and beta SSE create and retrieve calls, an
+exception from your event callback propagates to the caller, including an
+HTTP exception from another request or asynchronous cancellation. Delivery
+stops at that callback, the response closes and the client does not replay
+the request. Only failures in the client's own HTTP operations are converted
+to TransportError.

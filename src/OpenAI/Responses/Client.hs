@@ -6,7 +6,7 @@ module OpenAI.Responses.Client
   , streamBetaResponse, retrieveBetaResponseStream
   , streamResponse, retrieveResponseStream, ClientError(..), decodeResponse ) where
 
-import Control.Exception (catch, throwIO)
+import Control.Exception (Exception, SomeException, catch, mask, onException, throwIO, try)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
@@ -49,16 +49,24 @@ requestFor key payload = do
 
 baseRequest :: ByteString -> IO Request
 baseRequest key = do
-  base <- parseRequest "https://api.openai.com/v1/responses"
+  base <- transportIO $ parseRequest "https://api.openai.com/v1/responses"
   pure base { requestHeaders = [("Authorization", "Bearer " <> key)]
             , checkResponse = \_ _ -> pure ()
             , redirectCount = 0 }
 
-protect :: IO (Either ClientError a) -> IO (Either ClientError a)
-protect action = catch action unavailable
+-- Only mark exceptions raised while the client is operating the transport.
+-- Event callbacks run outside these handlers, even when they use http-client.
+data TransportFailure = TransportFailure deriving Show
+instance Exception TransportFailure
+
+transportIO :: IO a -> IO a
+transportIO action = catch action unavailable
   where
-    unavailable :: HttpException -> IO (Either ClientError a)
-    unavailable _ = pure (Left TransportError)
+    unavailable :: HttpException -> IO a
+    unavailable _ = throwIO TransportFailure
+
+protect :: IO (Either ClientError a) -> IO (Either ClientError a)
+protect action = catch action (\TransportFailure -> pure (Left TransportError))
 
 createResponse :: Client -> TextRequest -> IO (Either ClientError TextResponse)
 createResponse (Client manager key) payload = protect $ do
@@ -179,8 +187,15 @@ readResponseStream reader manager req emit = withClientResponse manager req $ \r
       pure (Left (serviceError res body))
 
 withClientResponse :: Manager -> Request -> (Network.HTTP.Client.Response BodyReader -> BodyReader -> IO a) -> IO a
-withClientResponse manager req use = withResponse req requestManager $ \res ->
-  use res (readWithTimeout (brRead (responseBody res)))
+withClientResponse manager req use = mask $ \restore -> do
+  res <- transportIO (responseOpen req requestManager)
+  let close = responseClose res
+      readChunk = transportIO (readWithTimeout (brRead (responseBody res)))
+  -- Attempt release on both exits. Once delivery has failed, keep its
+  -- exception primary even if the manager's close hook also fails.
+  result <- onException (restore (use res readChunk)) (try close :: IO (Either SomeException ()))
+  transportIO close
+  pure result
   where
     -- http-client can replay a write after losing the response on a reused
     -- connection. Keep the existing pool and hooks, but disable that retry.
