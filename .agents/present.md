@@ -1,5 +1,10 @@
 # Current state
 
+Pending delivery for Client #38, the Client 0.2.0.0 source package targets
+Responses API 0.2 and pins the accepted API revision in Stack. Stack enables
+strict warnings for Client. The [source release checks](../docs/developer/client-source-release.md)
+use the exact API archive and local transport fixtures.
+
 The client supports the existing text projection, structured non-streaming responses and incremental SSE. The detailed and streaming entry points decode HTTP service errors with status and request ID. Loopback and chunk-boundary tests run offline.
 
 All six SSE entry points share the callback ownership contract in
