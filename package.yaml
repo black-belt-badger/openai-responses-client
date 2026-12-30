@@ -1,47 +1,68 @@
 name: openai-responses-client
-version: 0.1.0.0
+version: 0.2.0.0
 license: MIT
 github: black-belt-badger/openai-responses-client
-synopsis: HTTPS client for creating OpenAI text responses
+synopsis: HTTP, streaming and WebSocket client for the OpenAI Responses API
+description: >
+  A client for typed OpenAI Responses operations over HTTPS, server-sent
+  events and WebSockets, with helpers for legacy text responses.
+category: Web
+maintainer: https://github.com/black-belt-badger/openai-responses-client/issues
+tested-with: GHC == 9.10.3
+extra-source-files:
+  - README.md
+  - CONTRIBUTING.md
+  - docs/user/README.md
+  - docs/developer/client-source-release.md
+  - docs/developer/ClientArchiveProbe.hs
+  - stack.yaml
+  - stack.yaml.lock
 dependencies:
-  - base >= 4.20 && < 5
-ghc-options: -Wall -Werror
+  - base == 4.20.*
+  - openai-responses-api == 0.2.*
+flags:
+  strict:
+    description: Treat compiler warnings as errors during development
+    manual: true
+    default: false
+ghc-options: -Wall
+when:
+  - condition: flag(strict)
+    ghc-options: -Werror
 library:
   other-modules:
     - OpenAI.Responses.Internal.Redaction
     - Paths_openai_responses_client
   source-dirs: src
   dependencies:
-    - openai-responses-api
-    - bytestring
-    - aeson
-    - http-client
-    - case-insensitive
-    - http-client-tls
-    - crypton-connection
-    - tls
-    - websockets
-    - http-types
-    - attoparsec
-    - text
+    - bytestring == 0.12.*
+    - aeson == 2.2.*
+    - http-client == 0.7.*
+    - case-insensitive == 1.2.*
+    - http-client-tls >= 0.3.6 && < 0.4
+    - crypton-connection == 0.4.*
+    - tls == 2.1.*
+    - websockets == 0.13.*
+    - http-types == 0.12.*
+    - attoparsec == 0.14.*
+    - text == 2.1.*
 tests:
   openai-responses-client-spec:
     main: Spec.hs
     source-dirs: test
     dependencies:
       - openai-responses-client
-      - hspec
-      - aeson
-      - http-types
-      - bytestring
-      - QuickCheck
-      - text
-      - openai-responses-api
-      - http-client
-      - wai
-      - warp
-      - crypton-connection
-      - websockets
-      - network
+      - hspec == 2.11.*
+      - aeson == 2.2.*
+      - http-types == 0.12.*
+      - bytestring == 0.12.*
+      - QuickCheck == 2.15.*
+      - text == 2.1.*
+      - http-client == 0.7.*
+      - wai == 3.2.*
+      - warp == 3.4.*
+      - crypton-connection == 0.4.*
+      - websockets == 0.13.*
+      - network == 3.2.*
     build-tools:
-      - hspec-discover:hspec-discover
+      - hspec-discover:hspec-discover == 2.11.*

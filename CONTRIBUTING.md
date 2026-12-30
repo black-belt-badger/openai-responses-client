@@ -4,7 +4,7 @@ Before editing for a GitHub issue, use its Development section or `gh issue deve
 
 ## Local verification
 
-Edit package.yaml and regenerate the Cabal file with Stack. Run `stack test` and `bash .agents/commands/check-patch.sh`. Name Hspec modules *Spec.hs and export spec. Tests run offline after dependencies have been installed.
+Edit package.yaml and regenerate the Cabal file with Stack. Run `stack test` and `bash .agents/commands/check-patch.sh`. Name Hspec modules *Spec.hs and export spec. Tests run offline after dependencies have been installed. Stack and CI enable the manual `strict` flag. Cabal builds use `-Wall` by default. See the [source release checks](docs/developer/client-source-release.md) for archive qualification.
 
 ## Verify streaming over a local connection
 
