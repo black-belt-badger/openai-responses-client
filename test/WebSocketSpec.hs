@@ -69,6 +69,17 @@ spec = describe "Responses WebSocket over loopback" $ do
     withPeer closePeer $ \socket -> do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket `shouldReturn` Left (SocketClosed 1000 "finished")
+  forM_ [("stable", fmap (fmap toJSON) . receiveResponseEvent),
+         ("beta", fmap (fmap toJSON) . receiveBetaResponseEvent)] $ \(label, receive) ->
+    forM_ [("safe reason", "policy violation", "policy violation"),
+           ("reflected bearer", "denied Bearer fixture-key here", "")] $ \(scenario, reason, expected) ->
+      it (label ++ " preserves provisional output and the close code with a " ++ scenario) $ do
+        let peer socket = WS.sendTextData socket deltaWire >> WS.sendCloseCode socket 1008 (reason :: LBS.ByteString)
+        withPeer peer $ \socket -> do
+          event <- receive socket
+          expectedDelta <- either fail pure (eitherDecode deltaWire)
+          event `shouldBe` Right expectedDelta
+          receive socket `shouldReturn` Left (SocketClosed 1008 expected)
   it "rejects malformed JSON and binary messages as invalid events" $
     withPeer invalidPeer $ \socket -> do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()

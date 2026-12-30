@@ -38,6 +38,7 @@ spec = do
   typedSseContinuationSpec
   transportRecoverySpec
   httpErrorBodySpec
+  redactionSpec
   callbackFailureSpec
   cleanupPrecedenceSpec
   framingSpec
@@ -669,6 +670,52 @@ httpErrorBodySpec = describe "HTTP error body precedence over loopback" $
     routes = jsonCreateCalls ++
       [ ("SSE " ++ label, \client -> send client (expectationFailure "event on HTTP error"))
       | (label, send) <- sseRoutes ]
+
+redactionSpec :: Spec
+redactionSpec = describe "SSE diagnostic redaction over loopback" $ do
+  forM_ terminalRoutes $ \(label, call) ->
+    it (label ++ " delivers the provisional event and redacts the terminal message") $
+      withLoopbackClient (app reflected) $ \client -> do
+        seen <- newIORef (0 :: Int)
+        result <- call client (modifyIORef' seen (+1))
+        readIORef seen `shouldReturn` 1
+        result `shouldBe` if label `elem` ["legacy create", "legacy retrieve"]
+          then Left (StreamFailure (ServiceEvent (ServiceError (Just "server_error") "")))
+          else Right ("error", "")
+  forM_ [("stable", stable), ("beta", beta)] $ \(label, run) ->
+    forM_ [("safe", "later", "invalid", "model"), ("reflected", "later", "fixture-key", "p:fixture-key")] $
+      \(scenario, msg, code, param) ->
+        it (label ++ " preserves safe diagnostic fields and partial output with " ++ scenario ++ " details") $ do
+          let unsafe = scenario == "reflected"
+              text = String
+              agent = object ["agent_name" .= text "worker"]
+              fields = ["type" .= text "error", "message" .= text msg, "sequence_number" .= (2 :: Int)]
+              wire = fields ++ ["code" .= text code, "param" .= text param, "agent" .= agent,
+                                "extension" .= [text "safe", text (if unsafe then "fixture-key" else "value")]]
+                     ++ ["fixture-key-name" .= True | unsafe]
+              expected = fields ++ ["code" .= optional code, "param" .= optional param, "agent" .= agent,
+                                   "extension" .= [text "safe", text (if unsafe then "" else "value")]]
+              optional val = if unsafe then Nothing else Just val
+          withLoopbackClient (app (LBS.toStrict (encode (object wire)))) $ \client -> do
+            events <- newIORef []
+            result <- run client (\event -> modifyIORef' events (++ [event]))
+            readIORef events `shouldReturn` [delta]
+            result `shouldBe` Right (Just (object expected))
+  where
+    delta = object ["type" .= String "response.output_text.delta", "sequence_number" .= (1 :: Int),
+                    "item_id" .= String "i", "output_index" .= (0 :: Int), "content_index" .= (0 :: Int),
+                    "logprobs" .= ([] :: [Value]), "delta" .= String "partial"]
+    reflected = "{\"type\":\"error\",\"message\":\"Bearer fixture-\\u006bey\",\"code\":\"server_error\",\"param\":null,\"sequence_number\":2}"
+    app terminal req respond = do
+      void (Wai.strictRequestBody req)
+      respond (Wai.responseLBS status200 [(hContentType, "text/event-stream")]
+                 (LBS.fromStrict (frame (LBS.toStrict (encode delta)) <> frame terminal)))
+    stable client emit = fmap (fmap problem) $
+      retrieveTypedResponseStream client "r" R.retrieveDefaults (emit . toJSON)
+    beta client emit = fmap (fmap problem) $
+      retrieveBetaResponseStream client R.Beta "r" R.retrieveDefaults (emit . toJSON)
+    problem (R.StreamingError err) = Just (toJSON err)
+    problem _ = Nothing
 
 framingSpec :: Spec
 framingSpec = describe "SSE wire framing" $

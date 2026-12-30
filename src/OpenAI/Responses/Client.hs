@@ -10,12 +10,14 @@ import Control.Exception (Exception, SomeAsyncException, SomeException, catch, c
                           evaluate, fromException, mask, onException, throwIO, try)
 import Control.Monad (mfilter)
 import Data.Aeson
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.CaseInsensitive as CI
 import Network.HTTP.Client
@@ -130,7 +132,7 @@ streamResponse :: ToJSON a => Client -> a -> (StreamEvent -> IO ()) -> IO (Eithe
 streamResponse client@(Client _ key) payload emit = case toJSON payload of
   Object fields -> protect $ do
     req <- requestFor key (Object (KM.insert "stream" (Bool True) fields))
-    readResponseStream ((== Completed) . outcome) readEventStream client req emit
+    readResponseStream ((== Completed) . outcome) (const readEventStream) client req emit
   _ -> pure (Left (InvalidResponse "Expected a request object"))
 
 -- | Stream an existing response using its ID. To resume, supply the last
@@ -139,29 +141,29 @@ streamResponse client@(Client _ key) payload emit = case toJSON payload of
 retrieveResponseStream :: Client -> Text -> Responses.RetrieveOptions -> (StreamEvent -> IO ())
                        -> IO (Either ClientError OpenAI.Responses.API.Response)
 retrieveResponseStream client rid options =
-  streamOperation ((== Completed) . outcome) readEventStream client (Responses.Retrieve rid (streamOptions options))
+  streamOperation ((== Completed) . outcome) (const readEventStream) client (Responses.Retrieve rid (streamOptions options))
 
 -- | Full stable events expose the created response ID and event cursor.
 streamTypedResponse :: Client -> R.CreateResponse -> (R.ResponseStreamEvent -> IO ())
                     -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
-streamTypedResponse client payload = streamOperation terminalCompleted readTypedEventStream client
+streamTypedResponse client payload = streamOperation terminalCompleted (typedReader redactStable readTypedEventStream) client
   (R.Create payload { R.createResponseStream = Present (Just True) })
 
 retrieveTypedResponseStream :: Client -> Text -> R.RetrieveOptions -> (R.ResponseStreamEvent -> IO ())
                             -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
 retrieveTypedResponseStream client rid options =
-  streamOperation terminalCompleted readTypedEventStream client (R.Retrieve rid (streamOptions options))
+  streamOperation terminalCompleted (typedReader redactStable readTypedEventStream) client (R.Retrieve rid (streamOptions options))
 
 streamBetaResponse :: Client -> R.BetaOptions -> R.BetaCreateResponse -> (R.BetaResponseStreamEvent -> IO ())
                    -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
-streamBetaResponse client beta payload = streamOperation terminalCompleted readBetaEventStream client
+streamBetaResponse client beta payload = streamOperation terminalCompleted (typedReader redactBeta readBetaEventStream) client
   (R.BetaCreate beta payload { R.betaCreateResponseStream = Present (Just True) })
 
 retrieveBetaResponseStream :: Client -> R.BetaOptions -> Text -> R.RetrieveOptions
                            -> (R.BetaResponseStreamEvent -> IO ())
                            -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
 retrieveBetaResponseStream client beta rid options =
-  streamOperation terminalCompleted readBetaEventStream client (R.BetaRetrieve beta rid (streamOptions options))
+  streamOperation terminalCompleted (typedReader redactBeta readBetaEventStream) client (R.BetaRetrieve beta rid (streamOptions options))
 
 streamOptions :: R.RetrieveOptions -> R.RetrieveOptions
 streamOptions options = options { R.stream = Present True }
@@ -170,7 +172,7 @@ terminalCompleted :: R.Terminal response err -> Bool
 terminalCompleted (R.Finished _) = True
 terminalCompleted _ = False
 
-streamOperation :: (result -> Bool) -> (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+streamOperation :: (result -> Bool) -> (ByteString -> BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
                 -> Client -> R.Request response wireEvent -> (event -> IO ()) -> IO (Either ClientError result)
 streamOperation completed reader client@(Client _ key) operation emit = protect $ do
   req <- typedRequest key "text/event-stream" (R.requestParts operation)
@@ -183,11 +185,11 @@ readDetailedResponse (Client manager key) req = withClientResponse (const True) 
     then either (Left . InvalidResponse) Right (eitherDecode body)
     else Left (serviceError key res body)
 
-readResponseStream :: (result -> Bool) -> (BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
+readResponseStream :: (result -> Bool) -> (ByteString -> BodyReader -> (event -> IO ()) -> IO (Either StreamError result))
                    -> Client -> Request -> (event -> IO ()) -> IO (Either ClientError result)
 readResponseStream completed reader (Client manager key) req emit = withClientResponse completed manager req $ \res readChunk ->
   if statusIsSuccessful (responseStatus res)
-    then either (Left . StreamFailure) Right <$> reader readChunk emit
+    then either (Left . StreamFailure . redactStreamError key) Right <$> reader key readChunk emit
     else do
       body <- readResponseBody (responseStatus res) readChunk
       pure (Left (serviceError key res body))
@@ -238,11 +240,67 @@ withClientResponse completed manager req use = mask $ \restore -> do
 
 serviceError :: ByteString -> Network.HTTP.Client.Response body -> LBS.ByteString -> ClientError
 serviceError key res body = ApiError (statusCode (responseStatus res))
-  (mfilter safe (lookup "x-request-id" (responseHeaders res)))
-  (redact <$> (decode body >>= parseMaybe (withObject "Error envelope" (.: "error"))))
+  (mfilter (safeBytes key) (lookup "x-request-id" (responseHeaders res)))
+  (redactServiceError key <$> (decode body >>= parseMaybe (withObject "Error envelope" (.: "error"))))
+
+
+safeBytes :: ByteString -> ByteString -> Bool
+safeBytes key value = BS.null key || not (key `BS.isInfixOf` value)
+
+safeText :: ByteString -> Text -> Bool
+safeText key = safeBytes key . TE.encodeUtf8
+
+message :: ByteString -> Text -> Text
+message key value = if safeText key value then value else ""
+
+redactServiceError :: ByteString -> ServiceError -> ServiceError
+redactServiceError key err = err
+  { errorCode = mfilter (safeText key) (errorCode err)
+  , errorMessage = message key (errorMessage err)
+  }
+
+redactStreamError :: ByteString -> StreamError -> StreamError
+redactStreamError key (ServiceEvent err) = ServiceEvent (redactServiceError key err)
+redactStreamError key (InvalidEvent err) = InvalidEvent (T.unpack (message key (T.pack err)))
+redactStreamError _ Interrupted = Interrupted
+
+-- Sanitize only validated error terminals. Deliver provisional and successful
+-- events exactly as decoded by the pinned API.
+typedReader :: (ByteString -> err -> err)
+            -> (BodyReader -> callback -> IO (Either StreamError (R.Terminal response err)))
+            -> ByteString -> BodyReader -> callback -> IO (Either StreamError (R.Terminal response err))
+typedReader redact reader key readChunk emit = fmap (fmap clean) (reader readChunk emit)
   where
-    safe value = BS.null key || not (key `BS.isInfixOf` value)
-    redact err = err
-      { errorCode = mfilter (safe . TE.encodeUtf8) (errorCode err)
-      , errorMessage = if safe (TE.encodeUtf8 (errorMessage err)) then errorMessage err else ""
-      }
+    clean (R.StreamingError err) = R.StreamingError (redact key err)
+    clean terminal = terminal
+
+redactStable :: ByteString -> R.ResponseErrorEvent -> R.ResponseErrorEvent
+redactStable key err = err
+  { R.responseErrorEventCode = mfilter (safeText key) (R.responseErrorEventCode err)
+  , R.responseErrorEventMessage = message key (R.responseErrorEventMessage err)
+  , R.responseErrorEventParam = mfilter (safeText key) (R.responseErrorEventParam err)
+  , R.responseErrorEventExtra = redactObject key (R.responseErrorEventExtra err)
+  }
+
+redactBeta :: ByteString -> R.BetaResponseErrorEvent -> R.BetaResponseErrorEvent
+redactBeta key err = err
+  { R.betaResponseErrorEventCode = mfilter (safeText key) (R.betaResponseErrorEventCode err)
+  , R.betaResponseErrorEventMessage = message key (R.betaResponseErrorEventMessage err)
+  , R.betaResponseErrorEventParam = mfilter (safeText key) (R.betaResponseErrorEventParam err)
+  , R.betaResponseErrorEventExtra = redactObject key (R.betaResponseErrorEventExtra err)
+  , R.betaResponseErrorEventAgent = case R.betaResponseErrorEventAgent err of
+      Present (Just agent) -> Present (Just agent
+        { R.betaAgentTagAgentName = message key (R.betaAgentTagAgentName agent)
+        , R.betaAgentTagExtra = redactObject key (R.betaAgentTagExtra agent) })
+      other -> other
+  }
+
+-- Unknown diagnostic fields can contain nested JSON and peer-chosen names.
+redactObject :: ByteString -> Object -> Object
+redactObject key fields = KM.fromList
+  [(name, clean value) | (name, value) <- KM.toList fields, safeText key (Key.toText name)]
+  where
+    clean (String value) = String (message key value)
+    clean (Object value) = Object (redactObject key value)
+    clean (Array values) = Array (fmap clean values)
+    clean value = value

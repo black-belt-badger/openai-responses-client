@@ -23,7 +23,7 @@ import qualified Network.WebSockets.Stream as Wire
 import qualified OpenAI.Responses as R
 import System.IO.Error (isEOFError)
 
-newtype ResponsesSocket = ResponsesSocket WS.Connection
+data ResponsesSocket = ResponsesSocket WS.Connection ByteString
 
 data SocketError
   = SocketHandshakeFailed
@@ -53,7 +53,7 @@ withResponsesWebSocket = withResponsesWebSocketUsing connect
 withResponsesWebSocketUsing :: IO Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
                             -> IO (Either SocketError a)
 withResponsesWebSocketUsing connect key action = mask $ \restore -> do
-  opened <- socketIO connect
+  opened <- socketIO key connect
   case opened of
     Left err -> pure (Left err)
     Right connection -> do
@@ -61,7 +61,7 @@ withResponsesWebSocketUsing connect key action = mask $ \restore -> do
       -- Keep the caller's exception primary if closing also fails.
       result <- onException (restore (withResponsesWebSocketOn connection key action))
                             (try close :: IO (Either SomeException ()))
-      closed <- socketIO close
+      closed <- socketIO key close
       pure (result <* closed)
 
 -- | Use an already connected transport. The caller owns its security and
@@ -69,15 +69,15 @@ withResponsesWebSocketUsing connect key action = mask $ \restore -> do
 withResponsesWebSocketOn :: Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
                          -> IO (Either SocketError a)
 withResponsesWebSocketOn connection key action = do
-  opened <- socketIO $ do
+  opened <- socketIO key $ do
     stream <- Wire.makeStream readChunk writeChunk
     WS.newClientConnection stream "api.openai.com" "/v1/responses" options
       [("Authorization", "Bearer " <> key)]
   case opened of
     Left err -> pure (Left err)
     Right socket -> do
-      result <- action (ResponsesSocket socket)
-      _ <- socketIO (WS.sendClose socket ("" :: ByteString))
+      result <- action (ResponsesSocket socket key)
+      _ <- socketIO key (WS.sendClose socket ("" :: ByteString))
       pure (Right result)
   where
     readChunk = do
@@ -102,11 +102,11 @@ sendBetaResponseEvent socket event = sendEvent socket isAppend event
       _ -> False
 
 sendEvent :: ToJSON event => ResponsesSocket -> Bool -> event -> IO (Either SocketError ())
-sendEvent (ResponsesSocket connection) isAppend event
+sendEvent (ResponsesSocket connection key) isAppend event
   | isAppend
   , not (LBS.null (LBS.drop (512 * 1024) payload)) =
       pure (Left (InvalidSocketMessage "Encoded content_part_buffer.append exceeds 512 KiB"))
-  | otherwise = socketIO (WS.sendTextData connection payload)
+  | otherwise = socketIO key (WS.sendTextData connection payload)
   where
     payload = encode event
 
@@ -120,14 +120,14 @@ receiveBetaResponseEvent :: ResponsesSocket -> IO (Either SocketError R.BetaResp
 receiveBetaResponseEvent = receiveEvent
 
 receiveEvent :: FromJSON event => ResponsesSocket -> IO (Either SocketError event)
-receiveEvent (ResponsesSocket connection) = do
-  result <- socketIO (WS.receiveDataMessage connection)
+receiveEvent (ResponsesSocket connection key) = do
+  result <- socketIO key (WS.receiveDataMessage connection)
   pure $ result >>= \message -> case message of
     WS.Text bytes _ -> either (Left . InvalidSocketMessage) Right (eitherDecode bytes)
     WS.Binary _ -> Left (InvalidSocketMessage "Expected a WebSocket text message")
 
-socketIO :: IO a -> IO (Either SocketError a)
-socketIO action = (Right <$> action) `catches`
+socketIO :: ByteString -> IO a -> IO (Either SocketError a)
+socketIO key action = (Right <$> action) `catches`
   [ Handler handleConnection
   , Handler (\(_ :: WS.HandshakeException) -> pure (Left SocketHandshakeFailed))
   , Handler (\(_ :: TLS.TLSException) -> pure (Left SocketTransportFailed))
@@ -138,7 +138,9 @@ socketIO action = (Right <$> action) `catches`
   where
     handleConnection err = pure . Left $ case err of
       WS.ConnectionClosed -> SocketInterrupted
-      WS.CloseRequest code reason -> SocketClosed code reason
+      WS.CloseRequest code reason
+        | not (BS.null key) && key `BS.isInfixOf` LBS.toStrict reason -> SocketClosed code LBS.empty
+        | otherwise -> SocketClosed code reason
       WS.ParseException reason -> InvalidSocketMessage reason
       WS.UnicodeException reason -> InvalidSocketMessage reason
     handleIO :: IOException -> IO (Either SocketError a)
