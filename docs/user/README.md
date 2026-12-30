@@ -173,3 +173,8 @@ the failure and its response ID with reflected credentials cleared from error
 diagnostics. A WebSocket protocol error also retains its typed event, status,
 lane and safe headers (including the request ID). In both cases an earlier
 text delta is still available to the caller as provisional output.
+
+Stable and beta WebSocket `response.failed` events retain the response ID,
+sequence number, safe lane and safe error fields. A beta `response.inject.failed`
+event also retains the rejected input and error code. Both paths clear reflected
+bearer keys from diagnostic messages and preserve previously delivered text.

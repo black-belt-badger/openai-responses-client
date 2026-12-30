@@ -274,14 +274,6 @@ typedReader snapshot redact reader key readChunk emit = fmap (fmap clean) (reade
     clean (R.Unsuccessful response) = R.Unsuccessful (snapshot key response)
     clean terminal = terminal
 
-redactStableSnapshot :: ByteString -> R.Response -> R.Response
-redactStableSnapshot key response = response
-  { R.responseError = fmap (redactSnapshotError key) (R.responseError response) }
-
-redactBetaSnapshot :: ByteString -> R.BetaResponse -> R.BetaResponse
-redactBetaSnapshot key response = response
-  { R.betaResponseError = fmap (redactSnapshotError key) (R.betaResponseError response) }
-
 redactStable :: ByteString -> R.ResponseErrorEvent -> R.ResponseErrorEvent
 redactStable key err = err
   { R.responseErrorEventCode = mfilter (safeText key) (R.responseErrorEventCode err)

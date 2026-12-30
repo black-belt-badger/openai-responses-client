@@ -38,3 +38,7 @@ routes, stable and beta WebSocket receives, and provisional event delivery.
 Client #34 extends authenticated diagnostic redaction to failed SSE snapshots
 and stable and beta WebSocket protocol errors. The loopback controls verify
 safe diagnostic fields and the partial text delivered before failure.
+
+Pending delivery for Client #36, stable and beta WebSocket failure snapshots
+and beta injection failures redact reflected keys in diagnostics. Loopback
+checks cover safe fields, rejected injection input and earlier text deltas.
