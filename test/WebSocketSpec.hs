@@ -6,7 +6,7 @@ import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO, try)
 import Control.Monad (forM_)
-import Data.Aeson (Value, eitherDecode, encode, toJSON)
+import Data.Aeson (Value, eitherDecode, encode, object, (.=), toJSON)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Text (Text)
@@ -80,6 +80,24 @@ spec = describe "Responses WebSocket over loopback" $ do
           expectedDelta <- either fail pure (eitherDecode deltaWire)
           event `shouldBe` Right expectedDelta
           receive socket `shouldReturn` Left (SocketClosed 1008 expected)
+  forM_ [("stable", fmap (fmap toJSON) . receiveResponseEvent),
+         ("beta", fmap (fmap toJSON) . receiveBetaResponseEvent)] $ \(label, receive) ->
+    forM_ [("safe", "try again", "try again"), ("reflected", "Bearer fixture-key", "")] $
+      \(scenario, wireMessage, expectedMessage) ->
+        it (label ++ " keeps the delta, lane, status and request ID on a " ++ scenario ++ " protocol error") $ do
+          let diagnostic msg = object
+                [ "type" .= ("error" :: Text), "stream_id" .= ("lane.1" :: Text)
+                , "status" .= (429 :: Int), "sequence_number" .= (2 :: Int)
+                , "error" .= object
+                    [ "type" .= ("rate_limit" :: Text), "code" .= ("slow_down" :: Text)
+                    , "message" .= (msg :: Text), "param" .= ("input" :: Text)
+                    , "headers" .= object ["x-request-id" .= ("req_safe" :: Text), "x-detail" .= msg]
+                    , "extra" .= [msg, "safe"] ] ]
+              peer socket = WS.sendTextData socket deltaWire >> WS.sendTextData socket (encode (diagnostic wireMessage))
+          withPeer peer $ \socket -> do
+            expectedDelta <- either fail pure (eitherDecode deltaWire)
+            receive socket `shouldReturn` Right expectedDelta
+            receive socket `shouldReturn` Right (diagnostic expectedMessage)
   it "rejects malformed JSON and binary messages as invalid events" $
     withPeer invalidPeer $ \socket -> do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()

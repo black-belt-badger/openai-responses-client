@@ -6,7 +6,8 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException(ThreadKilled), Exception(..), asyncExceptionFromException,
                           asyncExceptionToException, bracket, throwIO, throwTo)
 import Control.Monad (forM_, void)
-import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String))
+import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String, Object))
+import qualified Data.Aeson.KeyMap as KM
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Aeson.Types (Pair)
@@ -701,10 +702,39 @@ redactionSpec = describe "SSE diagnostic redaction over loopback" $ do
             result <- run client (\event -> modifyIORef' events (++ [event]))
             readIORef events `shouldReturn` [delta]
             result `shouldBe` Right (Just (object expected))
+  forM_ [("legacy", legacyFailed), ("stable", stableFailed), ("beta", betaFailed)] $ \(label, run) ->
+    forM_ [("safe", "try again", "try again"), ("reflected", "Bearer fixture-key", "")] $
+      \(scenario, wireMessage, expectedMessage) ->
+        it (label ++ " keeps partial text and the failed snapshot with a " ++ scenario ++ " message") $ do
+          fields <- maybe (fail "invalid snapshot fixture") pure $
+            decode (LBS.fromStrict (snapshot "resp_failed" ",\"status\":\"failed\",\"incomplete_details\":null"))
+          let diagnostic msg = object ["code" .= String "server_error", "message" .= String msg]
+              response = Object (KM.insert "error" (diagnostic wireMessage) fields)
+              terminal = object ["type" .= String "response.failed", "sequence_number" .= (2 :: Int), "response" .= response]
+          withLoopbackClient (app (LBS.toStrict (encode terminal))) $ \client -> do
+            events <- newIORef []
+            result <- run client (\event -> modifyIORef' events (++ [event]))
+            readIORef events `shouldReturn` [String "partial"]
+            result `shouldBe` Right (Just ("resp_failed", diagnostic expectedMessage))
   where
     delta = object ["type" .= String "response.output_text.delta", "sequence_number" .= (1 :: Int),
                     "item_id" .= String "i", "output_index" .= (0 :: Int), "content_index" .= (0 :: Int),
                     "logprobs" .= ([] :: [Value]), "delta" .= String "partial"]
+    legacyFailed client emit = fmap (fmap legacy) $
+      retrieveResponseStream client "r" R.retrieveDefaults $ \event -> case event of
+        TextDelta txt -> emit (String txt)
+        _ -> expectationFailure "expected text delta"
+    legacy response = case outcome response of
+      Failed (Just err) -> Just (identifier response, object ["code" .= errorCode err, "message" .= errorMessage err])
+      _ -> Nothing
+    stableFailed client emit = fmap (fmap (failed R.responseId R.responseError)) $
+      retrieveTypedResponseStream client "r" R.retrieveDefaults (emitDelta emit . toJSON)
+    betaFailed client emit = fmap (fmap (failed R.betaResponseId R.betaResponseError)) $
+      retrieveBetaResponseStream client R.Beta "r" R.retrieveDefaults (emitDelta emit . toJSON)
+    emitDelta emit (Object fields) | Just txt <- KM.lookup "delta" fields = emit txt
+    emitDelta _ _ = expectationFailure "expected text delta"
+    failed rid diagnostic (R.Unsuccessful response) = Just (rid response, toJSON (diagnostic response))
+    failed _ _ _ = Nothing
     reflected = "{\"type\":\"error\",\"message\":\"Bearer fixture-\\u006bey\",\"code\":\"server_error\",\"param\":null,\"sequence_number\":2}"
     app terminal req respond = do
       void (Wai.strictRequestBody req)
