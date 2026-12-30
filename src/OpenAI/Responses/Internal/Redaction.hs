@@ -1,7 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 module OpenAI.Responses.Internal.Redaction
   ( safeBytes, safeText, message, redactObject, mapOptional, redactAgent
-  , redactSnapshotError, redactSocketError, redactBetaSocketError ) where
+  , redactStableSnapshot, redactBetaSnapshot, redactSocketError, redactBetaSocketError
+  , redactFailedEvent, redactBetaFailedEvent, redactInjectFailed ) where
 
 import Data.Aeson (Object, Value(..))
 import qualified Data.Aeson.Key as Key
@@ -40,6 +41,14 @@ redactAgent key agent = agent
   { R.betaAgentTagAgentName = message key (R.betaAgentTagAgentName agent)
   , R.betaAgentTagExtra = redactObject key (R.betaAgentTagExtra agent)
   }
+
+redactStableSnapshot :: ByteString -> R.Response -> R.Response
+redactStableSnapshot key response = response
+  { R.responseError = fmap (redactSnapshotError key) (R.responseError response) }
+
+redactBetaSnapshot :: ByteString -> R.BetaResponse -> R.BetaResponse
+redactBetaSnapshot key response = response
+  { R.betaResponseError = fmap (redactSnapshotError key) (R.betaResponseError response) }
 
 redactSnapshotError :: ByteString -> R.ResponseErrorValue -> R.ResponseErrorValue
 redactSnapshotError key err = err
@@ -118,3 +127,28 @@ redactBetaSocketError key event = event
       { R.betaResponseWsErrorErrorDetailsBufferId = mapOptional clean (R.betaResponseWsErrorErrorDetailsBufferId value)
       , R.betaResponseWsErrorErrorDetailsExtra = redactObject key (R.betaResponseWsErrorErrorDetailsExtra value)
       }
+
+redactFailedEvent :: ByteString -> R.ResponseFailedEvent -> R.ResponseFailedEvent
+redactFailedEvent key event = event
+  { R.responseFailedEventResponse = redactStableSnapshot key (R.responseFailedEventResponse event)
+  , R.responseFailedEventExtra = redactObject key (R.responseFailedEventExtra event)
+  }
+
+redactBetaFailedEvent :: ByteString -> R.BetaResponseFailedEvent -> R.BetaResponseFailedEvent
+redactBetaFailedEvent key event = event
+  { R.betaResponseFailedEventResponse = redactBetaSnapshot key (R.betaResponseFailedEventResponse event)
+  , R.betaResponseFailedEventExtra = redactObject key (R.betaResponseFailedEventExtra event)
+  , R.betaResponseFailedEventAgent = mapOptional (fmap (redactAgent key)) (R.betaResponseFailedEventAgent event)
+  }
+
+redactInjectFailed :: ByteString -> R.BetaResponseInjectFailedEvent -> R.BetaResponseInjectFailedEvent
+redactInjectFailed key event = event
+  { R.betaResponseInjectFailedEventError = err
+      { R.betaResponseInjectFailedEventErrorMessage = message key (R.betaResponseInjectFailedEventErrorMessage err)
+      , R.betaResponseInjectFailedEventErrorExtra = redactObject key (R.betaResponseInjectFailedEventErrorExtra err)
+      }
+  , R.betaResponseInjectFailedEventExtra = redactObject key (R.betaResponseInjectFailedEventExtra event)
+  , R.betaResponseInjectFailedEventStreamId = mapOptional (message key) (R.betaResponseInjectFailedEventStreamId event)
+  }
+  where
+    err = R.betaResponseInjectFailedEventError event

@@ -21,7 +21,7 @@ import qualified Network.TLS as TLS
 import qualified Network.WebSockets as WS
 import qualified Network.WebSockets.Stream as Wire
 import qualified OpenAI.Responses as R
-import OpenAI.Responses.Internal.Redaction (redactSocketError, redactBetaSocketError, safeBytes)
+import OpenAI.Responses.Internal.Redaction
 import System.IO.Error (isEOFError)
 
 data ResponsesSocket = ResponsesSocket WS.Connection ByteString
@@ -116,6 +116,9 @@ sendEvent (ResponsesSocket connection key) isAppend event
 receiveResponseEvent :: ResponsesSocket -> IO (Either SocketError R.ResponsesServerEvent)
 receiveResponseEvent socket@(ResponsesSocket _ key) = fmap (fmap clean) (receiveEvent socket)
   where
+    clean (R.ServerStream (R.ResponsesWebSocketStreamEvent lane (R.SocketFailed event))) =
+      R.ServerStream (R.ResponsesWebSocketStreamEvent (mapOptional (message key) lane)
+                      (R.SocketFailed (redactFailedEvent key event)))
     clean (R.ServerError err) = R.ServerError (redactSocketError key err)
     clean event = event
 
@@ -123,13 +126,17 @@ receiveResponseEvent socket@(ResponsesSocket _ key) = fmap (fmap clean) (receive
 receiveBetaResponseEvent :: ResponsesSocket -> IO (Either SocketError R.BetaResponsesServerEvent)
 receiveBetaResponseEvent socket@(ResponsesSocket _ key) = fmap (fmap clean) (receiveEvent socket)
   where
+    clean (R.BetaServerStream (R.BetaResponsesWebSocketStreamEvent lane (R.BetaSocketFailed event))) =
+      R.BetaServerStream (R.BetaResponsesWebSocketStreamEvent (mapOptional (message key) lane)
+                          (R.BetaSocketFailed (redactBetaFailedEvent key event)))
+    clean (R.BetaServerInjectFailed event) = R.BetaServerInjectFailed (redactInjectFailed key event)
     clean (R.BetaServerError err) = R.BetaServerError (redactBetaSocketError key err)
     clean event = event
 
 receiveEvent :: FromJSON event => ResponsesSocket -> IO (Either SocketError event)
 receiveEvent (ResponsesSocket connection key) = do
   result <- socketIO key (WS.receiveDataMessage connection)
-  pure $ result >>= \message -> case message of
+  pure $ result >>= \frame -> case frame of
     WS.Text bytes _ -> either (Left . InvalidSocketMessage) Right (eitherDecode bytes)
     WS.Binary _ -> Left (InvalidSocketMessage "Expected a WebSocket text message")
 

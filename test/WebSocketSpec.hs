@@ -6,7 +6,8 @@ import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO, try)
 import Control.Monad (forM_)
-import Data.Aeson (Value, eitherDecode, encode, object, (.=), toJSON)
+import Data.Aeson (Value(Object), eitherDecode, encode, object, (.=), toJSON)
+import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Text (Text)
@@ -16,6 +17,7 @@ import qualified Network.Socket as TCP
 import qualified Network.WebSockets as WS
 import qualified OpenAI.Responses as R
 import OpenAI.Responses.WebSocket
+import SseFixture (snapshot)
 import System.IO.Error (eofErrorType, mkIOError)
 import qualified Network.Socket.ByteString as Net
 import System.Timeout (timeout)
@@ -98,6 +100,20 @@ spec = describe "Responses WebSocket over loopback" $ do
             expectedDelta <- either fail pure (eitherDecode deltaWire)
             receive socket `shouldReturn` Right expectedDelta
             receive socket `shouldReturn` Right (diagnostic expectedMessage)
+  let stable = fmap (fmap toJSON) . receiveResponseEvent
+      beta = fmap (fmap toJSON) . receiveBetaResponseEvent
+  forM_ [("stable snapshot", stable, failedSnapshot), ("beta snapshot", beta, failedSnapshot),
+         ("beta injection", beta, pure . rejectedInjection)] $ \(label, receive, failure) ->
+    forM_ [("safe", "try again", "try again"), ("redacted", "fixture-key", "")] $
+      \(scenario, original, expected) ->
+        it (label ++ " preserves partial text and safe fields with a " ++ scenario ++ " diagnostic") $ do
+          wire <- failure original
+          wanted <- failure expected
+          let peer socket = WS.sendTextData socket deltaWire >> WS.sendTextData socket (encode wire)
+          withPeer peer $ \socket -> do
+            expectedDelta <- either fail pure (eitherDecode deltaWire)
+            receive socket `shouldReturn` Right expectedDelta
+            receive socket `shouldReturn` Right wanted
   it "rejects malformed JSON and binary messages as invalid events" $
     withPeer invalidPeer $ \socket -> do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
@@ -203,6 +219,24 @@ spec = describe "Responses WebSocket over loopback" $ do
   where
     isInvalid (Left (InvalidSocketMessage _)) = True
     isInvalid _ = False
+
+failedSnapshot :: Text -> IO Value
+failedSnapshot msg = do
+  fields <- either fail pure (eitherDecode (LBS.fromStrict
+    (snapshot "resp_failed" ",\"status\":\"failed\",\"incomplete_details\":null")))
+  let diagnostic = object ["code" .= ("server_error" :: Text), "message" .= msg, "param" .= ("input" :: Text)]
+  pure $ object ["type" .= ("response.failed" :: Text), "stream_id" .= ("lane.1" :: Text),
+                 "sequence_number" .= (2 :: Int), "response" .= Object (KM.insert "error" diagnostic fields)]
+
+rejectedInjection :: Text -> Value
+rejectedInjection msg = object
+  [ "type" .= ("response.inject.failed" :: Text), "stream_id" .= ("lane.1" :: Text)
+  , "sequence_number" .= (2 :: Int), "response_id" .= ("resp_missing" :: Text)
+  , "input" .= [object ["type" .= ("function_call_output" :: Text), "call_id" .= ("call_1" :: Text),
+                        "output" .= ("42" :: Text)]]
+  , "error" .= object ["code" .= ("response_not_found" :: Text), "message" .= msg,
+                       "detail" .= [msg, "safe"]]
+  ]
 
 -- Include UTF-8 and a JSON escape in the unchecked record. Only the ASCII
 -- padding contributes exactly one encoded byte per character.
