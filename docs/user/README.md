@@ -161,3 +161,9 @@ exception from your event callback propagates to the caller, including an
 HTTP exception from another request or asynchronous cancellation. Delivery
 stops at that callback, the response closes and the client does not replay
 the request. The client's HTTP error handling applies only to its own transport operations.
+
+On a top-level SSE `error` event, the authenticated client clears a message
+containing its bearer key and omits affected code and parameter values. Typed
+errors retain the sequence number and safe diagnostic fields. A WebSocket
+close retains its code and returns an empty reason if the reason contains
+the key. Events delivered before either failure remain provisional.
