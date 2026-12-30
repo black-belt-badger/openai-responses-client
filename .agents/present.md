@@ -34,3 +34,7 @@ receive operations, including tool-result injection and its acknowledgements.
 Client #32 covers reflected bearer keys in top-level SSE error diagnostics
 and WebSocket close reasons. Offline loopback controls exercise all six SSE
 routes, stable and beta WebSocket receives, and provisional event delivery.
+
+Client #34 extends authenticated diagnostic redaction to failed SSE snapshots
+and stable and beta WebSocket protocol errors. The loopback controls verify
+safe diagnostic fields and the partial text delivered before failure.

@@ -167,3 +167,9 @@ containing its bearer key and omits affected code and parameter values. Typed
 errors retain the sequence number and safe diagnostic fields. A WebSocket
 close retains its code and returns an empty reason if the reason contains
 the key. Events delivered before either failure remain provisional.
+
+For a failed SSE snapshot, the legacy, stable and beta streaming calls return
+the failure and its response ID with reflected credentials cleared from error
+diagnostics. A WebSocket protocol error also retains its typed event, status,
+lane and safe headers (including the request ID). In both cases an earlier
+text delta is still available to the caller as provisional output.

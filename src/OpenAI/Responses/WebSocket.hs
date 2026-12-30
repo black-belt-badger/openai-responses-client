@@ -21,6 +21,7 @@ import qualified Network.TLS as TLS
 import qualified Network.WebSockets as WS
 import qualified Network.WebSockets.Stream as Wire
 import qualified OpenAI.Responses as R
+import OpenAI.Responses.Internal.Redaction (redactSocketError, redactBetaSocketError, safeBytes)
 import System.IO.Error (isEOFError)
 
 data ResponsesSocket = ResponsesSocket WS.Connection ByteString
@@ -113,11 +114,17 @@ sendEvent (ResponsesSocket connection key) isAppend event
 -- | Protocol errors from the server arrive as typed 'R.ServerError' events.
 -- A closed connection cannot produce a response or terminal event.
 receiveResponseEvent :: ResponsesSocket -> IO (Either SocketError R.ResponsesServerEvent)
-receiveResponseEvent = receiveEvent
+receiveResponseEvent socket@(ResponsesSocket _ key) = fmap (fmap clean) (receiveEvent socket)
+  where
+    clean (R.ServerError err) = R.ServerError (redactSocketError key err)
+    clean event = event
 
 -- | Decode beta acknowledgements and stream events using the pinned beta schema.
 receiveBetaResponseEvent :: ResponsesSocket -> IO (Either SocketError R.BetaResponsesServerEvent)
-receiveBetaResponseEvent = receiveEvent
+receiveBetaResponseEvent socket@(ResponsesSocket _ key) = fmap (fmap clean) (receiveEvent socket)
+  where
+    clean (R.BetaServerError err) = R.BetaServerError (redactBetaSocketError key err)
+    clean event = event
 
 receiveEvent :: FromJSON event => ResponsesSocket -> IO (Either SocketError event)
 receiveEvent (ResponsesSocket connection key) = do
@@ -139,8 +146,8 @@ socketIO key action = (Right <$> action) `catches`
     handleConnection err = pure . Left $ case err of
       WS.ConnectionClosed -> SocketInterrupted
       WS.CloseRequest code reason
-        | not (BS.null key) && key `BS.isInfixOf` LBS.toStrict reason -> SocketClosed code LBS.empty
-        | otherwise -> SocketClosed code reason
+        | safeBytes key (LBS.toStrict reason) -> SocketClosed code reason
+        | otherwise -> SocketClosed code LBS.empty
       WS.ParseException reason -> InvalidSocketMessage reason
       WS.UnicodeException reason -> InvalidSocketMessage reason
     handleIO :: IOException -> IO (Either SocketError a)

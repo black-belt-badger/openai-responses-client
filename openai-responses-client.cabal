@@ -23,6 +23,7 @@ library
       OpenAI.Responses.Stream
       OpenAI.Responses.WebSocket
   other-modules:
+      OpenAI.Responses.Internal.Redaction
       Paths_openai_responses_client
   hs-source-dirs:
       src
