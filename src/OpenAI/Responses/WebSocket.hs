@@ -111,7 +111,8 @@ sendEvent (ResponsesSocket connection key) isAppend event
   where
     payload = encode event
 
--- | Protocol errors from the server arrive as typed 'R.ServerError' events.
+-- | Protocol errors from the server arrive as typed @ServerError@ events
+-- from @OpenAI.Responses.Types@.
 -- A closed connection cannot produce a response or terminal event.
 receiveResponseEvent :: ResponsesSocket -> IO (Either SocketError R.ResponsesServerEvent)
 receiveResponseEvent socket@(ResponsesSocket _ key) = fmap (fmap clean) (receiveEvent socket)

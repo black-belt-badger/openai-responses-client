@@ -136,8 +136,8 @@ streamResponse client@(Client _ key) payload emit = case toJSON payload of
   _ -> pure (Left (InvalidResponse "Expected a request object"))
 
 -- | Stream an existing response using its ID. To resume, supply the last
--- observed sequence in 'Responses.startingAfter'. The server selects the
--- events strictly after that cursor. Each call makes one retrieval request.
+-- observed sequence in @startingAfter@ from @OpenAI.Responses.HTTP@. The server
+-- selects events strictly after that cursor. Each call makes one retrieval request.
 retrieveResponseStream :: Client -> Text -> Responses.RetrieveOptions -> (StreamEvent -> IO ())
                        -> IO (Either ClientError OpenAI.Responses.API.Response)
 retrieveResponseStream client rid options =
