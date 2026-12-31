@@ -48,6 +48,8 @@ library:
     - text == 2.1.*
 tests:
   openai-responses-client-spec:
+    # Warp's timer manager requires the threaded runtime for loopback tests.
+    ghc-options: -threaded
     main: Spec.hs
     source-dirs: test
     dependencies:

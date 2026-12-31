@@ -76,7 +76,7 @@ test-suite openai-responses-client-spec
       Paths_openai_responses_client
   hs-source-dirs:
       test
-  ghc-options: -Wall
+  ghc-options: -Wall -threaded
   build-tool-depends:
       hspec-discover:hspec-discover ==2.11.*
   build-depends:
