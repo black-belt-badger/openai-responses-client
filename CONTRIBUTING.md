@@ -53,5 +53,6 @@ that number and the text as sent. A terminal event completes the request.
 EOF leaves the delivered text available and reports `Interrupted`.
 
 These cases exercise the client against synthetic replies. They establish
-no guarantee about provider ordering. The client leaves filtering to the
-server and does not retry, reorder or deduplicate the resumed stream.
+no guarantee about provider ordering. The client delivers the events as
+received, without reordering or deduplicating them. The caller decides
+whether to resume again. GET requests retain the HTTP manager’s retry policy.
