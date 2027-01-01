@@ -43,3 +43,16 @@ recheck the base and head. After integration, verify the landed revision
 and push CI, then update the dated handoff with the remaining evidence and
 its owner. Track downstream acceptance, publication and hosted service
 verification separately.
+
+## Interpreting resumed stream sequences
+
+The stable and beta loopback tests save sequence 7, ignore the keepalive
+for checkpointing and request `starting_after=7` once. The normal first
+delta is 8. When the fixture instead sends 9, 7 or 6, the callback receives
+that number and the text as sent. A terminal event completes the request.
+EOF leaves the delivered text available and reports `Interrupted`.
+
+These cases exercise the client against synthetic replies. They establish
+no guarantee about provider ordering. The client delivers the events as
+received, without reordering or deduplicating them. The caller decides
+whether to resume again. GET requests retain the HTTP manager’s retry policy.

@@ -1026,27 +1026,34 @@ typedResumeCases :: (Eq result, Show result, ToJSON event)
                  -> (result -> Maybe (Text, Bool)) -> Spec
 typedResumeCases routing betaHeader foreground start resume sequenceOf idOf textOf finished = do
   it "still sends and resumes a typed foreground stream" $
-    checkTypedResume routing betaHeader [] foreground resume sequenceOf idOf textOf finished ResumeCompleted
+    checkTypedResume routing betaHeader 8 [] foreground resume sequenceOf idOf textOf finished ResumeCompleted
   it "resumes once after the last stored event with a default window" $ check R.Omitted [] ResumeCompleted
   it "resumes once with an explicit soonest window" $
     check (R.Present soonest) ["background_options" .= object ["completion_window" .= String "soonest"]] ResumeCompleted
+  -- Characterize callback delivery, not a guarantee about server sequencing.
+  forM_ [(9, "skipped"), (7, "repeated"), (6, "regressing")] $ \(number, kind) -> do
+    it ("delivers a " ++ kind ++ " sequence before completion") $
+      checkAt number R.Omitted [] ResumeCompleted
+    it ("retains partial text after a " ++ kind ++ " sequence at EOF") $
+      checkAt number R.Omitted [] ResumeInterrupted
   it "keeps the request ID and skips callbacks on an expired resume" $ check R.Omitted [] ResumeExpired
   it "reports EOF before a resumed terminal event" $ check R.Omitted [] ResumeInterrupted
   it "propagates the resume callback exception unchanged" $ check R.Omitted [] ResumeCallbackThrows
   it "closes the in-flight resume on local cancellation" $ check R.Omitted [] ResumeCancelled
   where
     soonest = R.mkBackgroundOptionsParam { R.backgroundOptionsParamCompletionWindow = R.Present R.BackgroundCompletionWindowEnumSoonest }
-    check options windowFields =
-      checkTypedResume routing betaHeader (("background" .= True) : windowFields)
+    check = checkAt 8
+    checkAt number options windowFields =
+      checkTypedResume routing betaHeader number (("background" .= True) : windowFields)
         (start options) resume sequenceOf idOf textOf finished
 
 checkTypedResume :: (Eq result, Show result, ToJSON event)
-                 => Query -> Maybe ByteString -> [Pair]
+                 => Query -> Maybe ByteString -> Integer -> [Pair]
                  -> (Client -> (event -> IO ()) -> IO (Either ClientError result))
                  -> (Client -> Text -> R.RetrieveOptions -> (event -> IO ()) -> IO (Either ClientError result))
                  -> (event -> Maybe Integer) -> (event -> Maybe Text) -> (event -> Maybe Text)
                  -> (result -> Maybe (Text, Bool)) -> ResumeCase -> Expectation
-checkTypedResume routing betaHeader createFields start resume sequenceOf idOf textOf finished resumeCase = do
+checkTypedResume routing betaHeader resumedNumber createFields start resume sequenceOf idOf textOf finished resumeCase = do
   requests <- newIORef []
   initialEvents <- newIORef []
   resumedEvents <- newIORef []
@@ -1077,7 +1084,8 @@ checkTypedResume routing betaHeader createFields start resume sequenceOf idOf te
         flush
         await "initial text callback before EOF" prefixSeen
       buffered bytes = Wai.responseLBS status200 [(hContentType, "text/event-stream")] (LBS.fromStrict bytes)
-      suffixFrame = frame (textEvent "8" "second")
+      suffixEvent = textEvent (LBS.toStrict (encode resumedNumber)) "second"
+      suffixFrame = frame suffixEvent
       stalled = Wai.responseRaw (\readPeer writePeer -> do
         writePeer (sseHeaders <> suffixFrame)
         readPeer >>= void . tryPutMVar disconnected . BS.null) unexpectedStreamRequest
@@ -1098,7 +1106,8 @@ checkTypedResume routing betaHeader createFields start resume sequenceOf idOf te
         ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> sequenceNumber
          <> ",\"item_id\":\"item_text\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\""
          <> fragment <> "\"" <> maybe "" (const ",\"agent\":{\"agent_name\":\"fixture\"}") betaHeader <> "}")
-      terminal = frame ("{\"type\":\"response.completed\",\"sequence_number\":9,\"response\":"
+      terminal = frame ("{\"type\":\"response.completed\",\"sequence_number\":"
+        <> LBS.toStrict (encode (max 9 (resumedNumber + 1))) <> ",\"response\":"
         <> snapshot "resp/observed" ",\"status\":\"completed\",\"incomplete_details\":null" <> "}")
       textFrom events = [fragment | event <- events, Just fragment <- [textOf event]]
       json = decode . LBS.fromStrict
@@ -1136,8 +1145,8 @@ checkTypedResume routing betaHeader createFields start resume sequenceOf idOf te
     case resumeCase of
       ResumeExpired -> null suffix `shouldBe` True
       _ -> do
-        map sequenceOf suffix `shouldBe` [Just 8]
-        map (Just . toJSON) suffix `shouldBe` [json (textEvent "8" "second")]
+        map sequenceOf suffix `shouldBe` [Just resumedNumber]
+        map (Just . toJSON) suffix `shouldBe` [json suffixEvent]
         mconcat (textFrom (events ++ suffix)) `shouldBe` "firstsecond"
   result `shouldBe` Just ()
   (reverse <$> readIORef requests) `shouldReturn` [createRequest, resumeRequest]
