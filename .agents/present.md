@@ -47,3 +47,9 @@ safe diagnostic fields and the partial text delivered before failure.
 Pending delivery for Client #36, stable and beta WebSocket failure snapshots
 and beta injection failures redact reflected keys in diagnostics. Loopback
 checks cover safe fields, rejected injection input and earlier text deltas.
+
+Pending delivery for Client #44, the typed stable and beta SSE creators
+reject completion windows of `2h` and `8h` locally. Offline loopback checks
+cover default and explicit `soonest` background streams and explicit resume
+from a caller-owned checkpoint, including expiry, interruption, callback
+exceptions and cancellation.
