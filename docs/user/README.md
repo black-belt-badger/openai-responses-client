@@ -41,12 +41,20 @@ Cancelling the thread running an SSE call closes its in-flight HTTP response.
 Use the separate Responses cancel operation to request cancellation of a
 background response on the server.
 
+For a streaming background create, set `background=true` and omit the
+completion window or set it to `soonest`. The typed create helpers
+`streamTypedResponse` and `streamBetaResponse` return `InvalidResponse`
+before sending a request or invoking the callback if the window is `2h`
+or `8h`. Use a non-streaming JSON create for those windows.
+
 Use `streamTypedResponse` to receive the pinned stable event types.
 A `R.StreamCreated` carries the response ID in
 `R.responseId (R.responseCreatedEventResponse event)`.
 For each processed event, `R.eventSequence` can supply the next checkpoint,
 including for text and refusal deltas. Keep the ID and the last processed
-sequence together. Call `retrieveTypedResponseStream` with that ID and
+sequence together. Leave the checkpoint alone when an event supplies no
+stored-event sequence, including keepalives. Call
+`retrieveTypedResponseStream` with that ID and
 `R.retrieveDefaults { R.startingAfter = R.Present lastSequence }` to request
 events strictly after the checkpoint. The GET sets `stream=true`.
 

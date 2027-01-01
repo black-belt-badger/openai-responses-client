@@ -146,8 +146,10 @@ retrieveResponseStream client rid options =
 -- | Full stable events expose the created response ID and event cursor.
 streamTypedResponse :: Client -> R.CreateResponse -> (R.ResponseStreamEvent -> IO ())
                     -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
-streamTypedResponse client payload = streamOperation terminalCompleted (typedReader redactStableSnapshot redactStable readTypedEventStream) client
-  (R.Create payload { R.createResponseStream = Present (Just True) })
+streamTypedResponse client payload
+  | incompatibleStreamWindow (R.createResponseBackgroundOptions payload) = const (pure (Left streamWindowError))
+  | otherwise = streamOperation terminalCompleted (typedReader redactStableSnapshot redactStable readTypedEventStream) client
+      (R.Create payload { R.createResponseStream = Present (Just True) })
 
 retrieveTypedResponseStream :: Client -> Text -> R.RetrieveOptions -> (R.ResponseStreamEvent -> IO ())
                             -> IO (Either ClientError (R.Terminal R.Response R.ResponseErrorEvent))
@@ -156,8 +158,20 @@ retrieveTypedResponseStream client rid options =
 
 streamBetaResponse :: Client -> R.BetaOptions -> R.BetaCreateResponse -> (R.BetaResponseStreamEvent -> IO ())
                    -> IO (Either ClientError (R.Terminal R.BetaResponse R.BetaResponseErrorEvent))
-streamBetaResponse client beta payload = streamOperation terminalCompleted (typedReader redactBetaSnapshot redactBeta readBetaEventStream) client
-  (R.BetaCreate beta payload { R.betaCreateResponseStream = Present (Just True) })
+streamBetaResponse client beta payload
+  | incompatibleStreamWindow (R.betaCreateResponseBackgroundOptions payload) = const (pure (Left streamWindowError))
+  | otherwise = streamOperation terminalCompleted (typedReader redactBetaSnapshot redactBeta readBetaEventStream) client
+      (R.BetaCreate beta payload { R.betaCreateResponseStream = Present (Just True) })
+
+incompatibleStreamWindow :: Optional R.BackgroundOptionsParam -> Bool
+incompatibleStreamWindow (Present options) = case R.backgroundOptionsParamCompletionWindow options of
+  Present R.BackgroundCompletionWindowEnum2h -> True
+  Present R.BackgroundCompletionWindowEnum8h -> True
+  _ -> False
+incompatibleStreamWindow R.Omitted = False
+
+streamWindowError :: ClientError
+streamWindowError = InvalidResponse "Streaming requires the soonest background completion window"
 
 retrieveBetaResponseStream :: Client -> R.BetaOptions -> Text -> R.RetrieveOptions
                            -> (R.BetaResponseStreamEvent -> IO ())

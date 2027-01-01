@@ -36,6 +36,7 @@ spec = do
   httpMatrixSpec
   httpSequenceSpec
   sseContinuationSpec
+  typedBackgroundWindowSpec
   typedSseContinuationSpec
   transportRecoverySpec
   httpErrorBodySpec
@@ -938,42 +939,127 @@ sseHeaders = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
 provisionalFrame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n"
 terminalFrame = terminalFrameBytes "completed" "resp_local"
 
+typedBetaCreate :: R.BetaCreateResponse
+typedBetaCreate = R.mkBetaCreateResponse
+  { R.betaCreateResponseModel = R.Present "fixture-model"
+  , R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hello") }
+
+typedBackgroundWindowSpec :: Spec
+typedBackgroundWindowSpec = describe "typed background completion windows" $
+  forM_ [("2h", R.BackgroundCompletionWindowEnum2h), ("8h", R.BackgroundCompletionWindowEnum8h)] $ \(label, window) -> do
+    let options = R.mkBackgroundOptionsParam { R.backgroundOptionsParamCompletionWindow = R.Present window }
+        stable = (R.textCreate "fixture-model" "hello")
+          { R.createResponseBackground = R.Present (Just True), R.createResponseBackgroundOptions = R.Present options }
+        beta = typedBetaCreate
+          { R.betaCreateResponseBackground = R.Present (Just True), R.betaCreateResponseBackgroundOptions = R.Present options }
+    it ("rejects stable SSE but accepts JSON for " ++ label) $
+      checkBackgroundWindow [] window
+        (\client emit -> fmap void (streamTypedResponse client stable (const emit)))
+        (\client -> fmap void (executeResponseRequest client (R.Create stable)))
+    it ("rejects beta SSE but accepts JSON for " ++ label) $
+      checkBackgroundWindow [("beta", Just "true")] window
+        (\client emit -> fmap void (streamBetaResponse client R.Beta beta (const emit)))
+        (\client -> fmap void (executeResponseRequest client (R.BetaCreate R.Beta beta)))
+
+checkBackgroundWindow :: Query -> R.BackgroundCompletionWindowEnum
+                      -> (Client -> IO () -> IO (Either ClientError ()))
+                      -> (Client -> IO (Either ClientError ())) -> Expectation
+checkBackgroundWindow routing window start sendJSON = do
+  requests <- newIORef []
+  callbacks <- newIORef (0 :: Int)
+  let app req respond = do
+        body <- Wai.strictRequestBody req
+        modifyIORef' requests ((Wai.requestMethod req, Wai.rawPathInfo req, Wai.queryString req, decode body) :)
+        respond $ Wai.responseLBS status200 [(hContentType, "application/json")]
+          (LBS.fromStrict (snapshot "resp_json" ",\"status\":\"queued\",\"incomplete_details\":null"))
+      expected = object
+        [ "model" .= String "fixture-model", "input" .= String "hello", "background" .= True
+        , "background_options" .= object ["completion_window" .= window] ]
+  result <- timeout 5000000 $ withLoopbackClient app $ \client -> do
+    rejected <- start client (modifyIORef' callbacks (+ 1))
+    readIORef requests `shouldReturn` []
+    readIORef callbacks `shouldReturn` 0
+    rejected `shouldBe` Left (InvalidResponse "Streaming requires the soonest background completion window")
+    sendJSON client `shouldReturn` Right ()
+  result `shouldBe` Just ()
+  readIORef requests `shouldReturn` [(methodPost, "/v1/responses", routing, Just expected)]
+
 typedSseContinuationSpec :: Spec
-typedSseContinuationSpec = describe "pinned typed SSE over loopback" $ do
-  it "resumes a stable text stream using the ID and cursor observed by the public callback" $
-    checkTypedResume [] Nothing
-      (\client emit -> streamTypedResponse client (R.textCreate "fixture-model" "hello") emit)
-      retrieveTypedResponseStream R.eventSequence stableId (fmap R.responseId . stableFinished)
-  it "resumes beta SSE using beta routing and preserves agent metadata" $
-    checkTypedResume [("beta", Just "true")] (Just "responses_multi_agent=v1")
-      (\client emit -> streamBetaResponse client R.MultiAgentV1 betaCreate emit)
+typedSseContinuationSpec = describe "typed SSE over loopback" $ do
+  describe "stable" $
+    typedResumeCases [] Nothing
+      (\client -> streamTypedResponse client (R.textCreate "fixture-model" "hello"))
+      (\options client -> streamTypedResponse client (stableCreate options))
+      retrieveTypedResponseStream R.eventSequence stableId stableText stableFinished
+  describe "beta" $
+    typedResumeCases [("beta", Just "true")] (Just "responses_multi_agent=v1")
+      (\client -> streamBetaResponse client R.MultiAgentV1 typedBetaCreate)
+      (\options client -> streamBetaResponse client R.MultiAgentV1 (betaCreate options))
       (\client -> retrieveBetaResponseStream client R.MultiAgentV1)
-      R.betaEventSequence betaId (fmap R.betaResponseId . betaFinished)
+      R.betaEventSequence betaId betaText betaFinished
   where
-    betaCreate = R.mkBetaCreateResponse
-      { R.betaCreateResponseModel = R.Present "fixture-model"
-      , R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hello") }
+    stableCreate options = (R.textCreate "fixture-model" "hello")
+      { R.createResponseBackground = R.Present (Just True), R.createResponseBackgroundOptions = options }
+    betaCreate options = typedBetaCreate
+      { R.betaCreateResponseBackground = R.Present (Just True), R.betaCreateResponseBackgroundOptions = options }
     stableId (R.StreamCreated event) = Just (R.responseId (R.responseCreatedEventResponse event))
     stableId _ = Nothing
     betaId (R.BetaStreamCreated event) = Just (R.betaResponseId (R.betaResponseCreatedEventResponse event))
     betaId _ = Nothing
-    stableFinished (R.Finished response) = Just response
+    stableText (R.StreamOutputTextDelta event) = Just (R.responseTextDeltaEventDelta event)
+    stableText _ = Nothing
+    betaText (R.BetaStreamOutputTextDelta event) = Just (R.betaResponseTextDeltaEventDelta event)
+    betaText _ = Nothing
+    stableFinished (R.Finished response) = Just (R.responseId response, R.responseStatus response == R.Present R.ResponseStatusCompleted)
     stableFinished _ = Nothing
-    betaFinished (R.Finished response) = Just response
+    betaFinished (R.Finished response) = Just (R.betaResponseId response, R.betaResponseStatus response == R.Present R.BetaResponseStatusCompleted)
     betaFinished _ = Nothing
 
-checkTypedResume :: (Eq result, Show result, ToJSON event)
+data ResumeCase = ResumeCompleted | ResumeExpired | ResumeInterrupted | ResumeCallbackThrows | ResumeCancelled
+
+typedResumeCases :: (Eq result, Show result, ToJSON event)
                  => Query -> Maybe ByteString
                  -> (Client -> (event -> IO ()) -> IO (Either ClientError result))
+                 -> (R.Optional R.BackgroundOptionsParam -> Client -> (event -> IO ()) -> IO (Either ClientError result))
                  -> (Client -> Text -> R.RetrieveOptions -> (event -> IO ()) -> IO (Either ClientError result))
-                 -> (event -> Maybe Integer) -> (event -> Maybe Text) -> (result -> Maybe Text) -> Expectation
-checkTypedResume routing betaHeader start resume sequenceOf idOf finishedId = do
+                 -> (event -> Maybe Integer) -> (event -> Maybe Text) -> (event -> Maybe Text)
+                 -> (result -> Maybe (Text, Bool)) -> Spec
+typedResumeCases routing betaHeader foreground start resume sequenceOf idOf textOf finished = do
+  it "still sends and resumes a typed foreground stream" $
+    checkTypedResume routing betaHeader [] foreground resume sequenceOf idOf textOf finished ResumeCompleted
+  it "resumes once after the last stored event with a default window" $ check R.Omitted [] ResumeCompleted
+  it "resumes once with an explicit soonest window" $
+    check (R.Present soonest) ["background_options" .= object ["completion_window" .= String "soonest"]] ResumeCompleted
+  it "keeps the request ID and skips callbacks on an expired resume" $ check R.Omitted [] ResumeExpired
+  it "reports EOF before a resumed terminal event" $ check R.Omitted [] ResumeInterrupted
+  it "propagates the resume callback exception unchanged" $ check R.Omitted [] ResumeCallbackThrows
+  it "closes the in-flight resume on local cancellation" $ check R.Omitted [] ResumeCancelled
+  where
+    soonest = R.mkBackgroundOptionsParam { R.backgroundOptionsParamCompletionWindow = R.Present R.BackgroundCompletionWindowEnumSoonest }
+    check options windowFields =
+      checkTypedResume routing betaHeader (("background" .= True) : windowFields)
+        (start options) resume sequenceOf idOf textOf finished
+
+checkTypedResume :: (Eq result, Show result, ToJSON event)
+                 => Query -> Maybe ByteString -> [Pair]
+                 -> (Client -> (event -> IO ()) -> IO (Either ClientError result))
+                 -> (Client -> Text -> R.RetrieveOptions -> (event -> IO ()) -> IO (Either ClientError result))
+                 -> (event -> Maybe Integer) -> (event -> Maybe Text) -> (event -> Maybe Text)
+                 -> (result -> Maybe (Text, Bool)) -> ResumeCase -> Expectation
+checkTypedResume routing betaHeader createFields start resume sequenceOf idOf textOf finished resumeCase = do
   requests <- newIORef []
   initialEvents <- newIORef []
   resumedEvents <- newIORef []
+  savedCursor <- newIORef Nothing
+  prefixSeen <- newEmptyMVar
+  disconnected <- newEmptyMVar
   let origin = "/v1/responses"
       target = origin <> "/resp%2Fobserved"
       checkpointQuery = routing ++ [("stream", Just "true"), ("starting_after", Just "7")]
+      createRequest = (methodPost, origin, routing)
+      resumeRequest = (methodGet, target, checkpointQuery)
+      expectedCreate = object
+        (["model" .= String "fixture-model", "input" .= String "hello", "stream" .= True] ++ createFields)
       app req respond = do
         body <- Wai.strictRequestBody req
         let actual = (Wai.requestMethod req, Wai.rawPathInfo req, Wai.queryString req)
@@ -981,35 +1067,77 @@ checkTypedResume routing betaHeader start resume sequenceOf idOf finishedId = do
             validHeaders = lookup hAuthorization headers == Just "Bearer fixture-key"
               && lookup hAccept headers == Just "text/event-stream"
               && lookup "OpenAI-Beta" headers == betaHeader
-            validCreate = actual == (methodPost, origin, routing)
-              && decode body == Just (object ["model" .= String "fixture-model", "input" .= String "hello", "stream" .= True])
-            validResume = actual == (methodGet, target, checkpointQuery) && LBS.null body
         modifyIORef' requests (actual :)
-        respond $ if validHeaders && (validCreate || validResume)
-          then Wai.responseLBS status200 [(hContentType, "text/event-stream")]
-            (LBS.fromStrict (if validCreate then created <> frame (textEvent "7" "first") else frame (textEvent "8" "second") <> terminal))
-          else unexpectedStreamRequest
-      streamState events = \event -> modifyIORef' events (event :)
+        respond $ case () of
+          _ | validHeaders && actual == createRequest && decode body == Just expectedCreate -> initialResponse
+            | validHeaders && actual == resumeRequest && LBS.null body -> resumedResponse
+            | otherwise -> unexpectedStreamRequest
+      initialResponse = Wai.responseStream status200 [(hContentType, "text/event-stream")] $ \write flush -> do
+        write (byteString (created <> frame (textEvent "7" "first") <> frame keepalive))
+        flush
+        await "initial text callback before EOF" prefixSeen
+      buffered bytes = Wai.responseLBS status200 [(hContentType, "text/event-stream")] (LBS.fromStrict bytes)
+      suffixFrame = frame (textEvent "8" "second")
+      stalled = Wai.responseRaw (\readPeer writePeer -> do
+        writePeer (sseHeaders <> suffixFrame)
+        readPeer >>= void . tryPutMVar disconnected . BS.null) unexpectedStreamRequest
+      resumedResponse = case resumeCase of
+        ResumeCompleted -> buffered (suffixFrame <> terminal)
+        ResumeExpired -> Wai.responseLBS status404 [("x-request-id", "req_expired")] "{}"
+        ResumeInterrupted -> buffered suffixFrame
+        ResumeCallbackThrows -> stalled
+        ResumeCancelled -> stalled
+      observeInitial event = do
+        modifyIORef' initialEvents (event :)
+        forM_ (sequenceOf event) $ \cursor -> modifyIORef' savedCursor (const (Just cursor))
+        forM_ (textOf event) $ \_ -> void (tryPutMVar prefixSeen ())
       created = frame ("{\"type\":\"response.created\",\"sequence_number\":1,\"response\":"
         <> snapshot "resp/observed" ",\"status\":\"in_progress\",\"incomplete_details\":null" <> "}")
+      keepalive = "{\"type\":\"keepalive\",\"sequence_number\":100}"
       textEvent sequenceNumber fragment =
         ("{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> sequenceNumber
          <> ",\"item_id\":\"item_text\",\"output_index\":0,\"content_index\":0,\"logprobs\":[],\"delta\":\""
          <> fragment <> "\"" <> maybe "" (const ",\"agent\":{\"agent_name\":\"fixture\"}") betaHeader <> "}")
-      terminal = terminalFrameBytes "completed" "resp/observed"
-  withLoopbackClient app $ \client -> do
-    start client (streamState initialEvents) `shouldReturn` Left (StreamFailure Interrupted)
+      terminal = frame ("{\"type\":\"response.completed\",\"sequence_number\":9,\"response\":"
+        <> snapshot "resp/observed" ",\"status\":\"completed\",\"incomplete_details\":null" <> "}")
+      textFrom events = [fragment | event <- events, Just fragment <- [textOf event]]
+      json = decode . LBS.fromStrict
+  result <- timeout 10000000 $ withLoopbackClient app $ \client -> do
+    start client observeInitial `shouldReturn` Left (StreamFailure Interrupted)
+    readIORef requests `shouldReturn` [createRequest]
     events <- reverse <$> readIORef initialEvents
-    (rid, cursor) <- case events of
-      [opening, text] -> case (idOf opening, sequenceOf text) of
-        (Just observedId, Just observedCursor) -> pure (observedId, observedCursor)
-        _ -> fail "the callback must retain the response ID and the last text sequence"
-      _ -> fail "expected created and text delta events before EOF"
+    checkpoint <- readIORef savedCursor
+    (rid, cursor) <- case ([observed | Just observed <- map idOf events], checkpoint) of
+      ([observedId], Just observedCursor) -> pure (observedId, observedCursor)
+      _ -> fail "the callback must retain the created ID and the last stored-event sequence"
     (rid, cursor) `shouldBe` ("resp/observed", 7)
-    resumed <- resume client rid R.retrieveDefaults { R.startingAfter = R.Present cursor } (streamState resumedEvents)
-    (finishedId <$> resumed) `shouldBe` Right (Just rid)
+    map sequenceOf events `shouldBe` [Just 1, Just 7, Nothing]
+    map (Just . toJSON) (drop 1 events) `shouldBe` [json (textEvent "7" "first"), json keepalive]
+    textFrom events `shouldBe` ["first"]
+    let run afterEvent = resume client rid R.retrieveDefaults { R.startingAfter = R.Present cursor } $ \event -> do
+          modifyIORef' resumedEvents (event :)
+          afterEvent
+    case resumeCase of
+      ResumeCompleted -> do
+        resumed <- run (pure ())
+        (finished <$> resumed) `shouldBe` Right (Just (rid, True))
+      ResumeExpired -> run (pure ()) `shouldReturn` Left (ApiError 404 (Just "req_expired") Nothing)
+      ResumeInterrupted -> run (pure ()) `shouldReturn` Left (StreamFailure Interrupted)
+      ResumeCallbackThrows -> do
+        let marker = userError "resume-callback"
+        shouldThrow (run (throwIO marker)) (== marker)
+        await "peer close after resume callback exception" disconnected `shouldReturn` True
+      ResumeCancelled -> do
+        entered <- newEmptyMVar
+        blocked <- newEmptyMVar
+        cancelAfterEntry entered (run (void (tryPutMVar entered ()) >> takeMVar blocked))
+        await "peer close after resume cancellation" disconnected `shouldReturn` True
     suffix <- readIORef resumedEvents
-    map sequenceOf suffix `shouldBe` [Just 8]
-    map (Just . toJSON) suffix `shouldBe` [decode (LBS.fromStrict (textEvent "8" "second"))]
-  (reverse <$> readIORef requests) `shouldReturn`
-    [(methodPost, origin, routing), (methodGet, target, checkpointQuery)]
+    case resumeCase of
+      ResumeExpired -> null suffix `shouldBe` True
+      _ -> do
+        map sequenceOf suffix `shouldBe` [Just 8]
+        map (Just . toJSON) suffix `shouldBe` [json (textEvent "8" "second")]
+        mconcat (textFrom (events ++ suffix)) `shouldBe` "firstsecond"
+  result `shouldBe` Just ()
+  (reverse <$> readIORef requests) `shouldReturn` [createRequest, resumeRequest]
