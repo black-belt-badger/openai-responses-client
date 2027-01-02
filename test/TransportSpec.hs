@@ -34,6 +34,7 @@ spec :: Spec
 spec = do
   legacySpec
   httpMatrixSpec
+  betaMultiAgentHttpSpec
   httpSequenceSpec
   sseContinuationSpec
   typedBackgroundWindowSpec
@@ -241,7 +242,15 @@ data OperationStep = OperationStep Method ByteString Query (Maybe ByteString)
                                    LBS.ByteString Status LBS.ByteString
 
 withOperations :: [OperationStep] -> (Client -> IO a) -> IO a
-withOperations steps send = do
+withOperations = withOperationBodies matchesJsonBody
+  where
+    matchesJsonBody expected actual
+      | LBS.null expected = LBS.null actual
+      | otherwise = (decode actual :: Maybe Value) == decode expected
+
+withOperationBodies :: (LBS.ByteString -> LBS.ByteString -> Bool)
+                    -> [OperationStep] -> (Client -> IO a) -> IO a
+withOperationBodies matchesBody steps send = do
   requests <- newIORef 0
   let app req respond = do
         index <- atomicModifyIORef' requests (\n -> (n + 1, n))
@@ -260,11 +269,87 @@ withOperations steps send = do
       , lookup hAuthorization headers == Just "Bearer fixture-key"
       , lookup hAccept headers == Just "application/json"
       , lookup hContentType headers == contentType
-      , lookup "OpenAI-Beta" headers == betaHeader, validBody ]
+      , [value | (name, value) <- headers, name == "OpenAI-Beta"] == maybe [] pure betaHeader
+      , matchesBody sent payload ]
       where
         headers = Wai.requestHeaders req
         contentType = if LBS.null sent then Nothing else Just "application/json"
-        validBody = if LBS.null sent then LBS.null payload else (decode payload :: Maybe Value) == decode sent
+
+betaMultiAgentHttpSpec :: Spec
+betaMultiAgentHttpSpec = describe "typed beta multi-agent HTTP create over loopback" $ do
+  it "decodes the spawn exchange, child message and child function call with explicit opt-in" $ do
+    response <- runBeta R.MultiAgentV1 optIn (multiAgentResponse spawnCallId) >>= requireSuccess
+    case R.betaResponseOutput response of
+      [ R.BetaOutputItemMultiAgentCall spawn
+        , R.BetaOutputItemMultiAgentCallOutput spawnOutput
+        , R.BetaOutputItemAgentMessage message
+        , R.BetaOutputItemFunctionCall call ] -> do
+          R.betaMultiAgentCallAction spawn `shouldBe` R.BetaMultiAgentActionSpawnAgent
+          R.betaMultiAgentCallAgent spawn `shouldBe` R.Omitted
+          R.betaMultiAgentCallCallId spawn `shouldBe` "call_spawn"
+          R.betaMultiAgentCallOutputAction spawnOutput `shouldBe` R.BetaMultiAgentActionSpawnAgent
+          R.betaMultiAgentCallOutputCallId spawnOutput `shouldBe` R.betaMultiAgentCallCallId spawn
+          map R.outputTextContentText (R.betaMultiAgentCallOutputOutput spawnOutput) `shouldBe` ["child_1"]
+          case R.betaAgentMessageAgent message of
+            R.Present agent -> R.betaAgentTagAgentName agent `shouldBe` "child_1"
+            R.Omitted -> expectationFailure "Missing child message agent"
+          R.betaAgentMessageAuthor message `shouldBe` "child_1"
+          R.betaAgentMessageRecipient message `shouldBe` "parent"
+          case R.betaAgentMessageContent message of
+            [R.BetaAgentMessageContentElementText part] -> R.textContentText part `shouldBe` "Ready"
+            content -> expectationFailure ("Unexpected child message content: " ++ show content)
+          case R.betaFunctionToolCallAgent call of
+            R.Present (Just agent) -> R.betaAgentTagAgentName agent `shouldBe` "child_1"
+            agent -> expectationFailure ("Unexpected child function agent: " ++ show agent)
+          R.betaFunctionToolCallCallId call `shouldBe` "call_child"
+          R.betaFunctionToolCallAsync call `shouldBe` R.Omitted
+          case R.betaFunctionToolCallCaller call of
+            R.Present (Just (R.ToolCallCallerProgram caller)) ->
+              R.programToolCallCallerCallerId caller `shouldBe` "call_program"
+            caller -> expectationFailure ("Unexpected child function caller: " ++ show caller)
+      items -> expectationFailure ("Unexpected beta output items: " ++ show items)
+
+  it "sends the beta query without the optional header for plain Beta" $ do
+    response <- runBeta R.Beta Nothing (responseFixture "completed") >>= requireSuccess
+    R.betaResponseId response `shouldBe` "resp/a? b"
+
+  it "rejects a recognized spawn item with a non-string call_id" $ do
+    result <- runBeta R.MultiAgentV1 optIn (multiAgentResponse "42")
+    case result of
+      Left (InvalidResponse diagnostic) -> show diagnostic `shouldContain` "call_id"
+      other -> expectationFailure ("Expected a call_id decoding error, got: " ++ show other)
+
+  it "keeps the stable create request bytes and omits the beta query and header" $ do
+    let step = OperationStep methodPost "/v1/responses" [] Nothing
+          "{\"input\":\"hi\",\"model\":\"m\"}" status200 (responseFixture "completed")
+    response <- withOperationBodies (==) [step] (\client ->
+      executeResponseRequest client (R.Create (R.textCreate "m" "hi"))) >>= requireSuccess
+    R.responseId response `shouldBe` "resp/a? b"
+  where
+    optIn = Just "responses_multi_agent=v1"
+    payload = R.mkBetaCreateResponse
+      { R.betaCreateResponseModel = R.Present "m"
+      , R.betaCreateResponseInput = R.Present (R.BetaInputParamText "hi") }
+    runBeta options header =
+      runOperation (R.BetaCreate options payload) methodPost "/v1/responses"
+        [("beta", Just "true")] header "{\"input\":\"hi\",\"model\":\"m\"}" status200
+    spawnCallId = "\"call_spawn\""
+
+-- The beta Create reference specifies the item envelopes. The action arguments
+-- and output text are synthetic, and the loopback peer only replays them.
+multiAgentResponse :: LBS.ByteString -> LBS.ByteString
+multiAgentResponse spawnCallId =
+  responseFixtureWithOutput "resp_multi" "completed" $
+  "["
+  <> "{\"type\":\"multi_agent_call\",\"id\":\"mac_spawn\",\"action\":\"spawn_agent\","
+  <> "\"arguments\":\"{}\",\"call_id\":" <> spawnCallId <> "},"
+  <> "{\"type\":\"multi_agent_call_output\",\"id\":\"maco_spawn\",\"action\":\"spawn_agent\","
+  <> "\"call_id\":\"call_spawn\",\"output\":[{\"type\":\"output_text\",\"text\":\"child_1\","
+  <> "\"annotations\":[],\"logprobs\":[]}]},"
+  <> "{\"type\":\"agent_message\",\"id\":\"msg_child\",\"agent\":{\"agent_name\":\"child_1\"},"
+  <> "\"author\":\"child_1\",\"recipient\":\"parent\",\"content\":[{\"type\":\"text\",\"text\":\"Ready\"}]},"
+  <> "{\"type\":\"function_call\",\"agent\":{\"agent_name\":\"child_1\"},\"call_id\":\"call_child\","
+  <> "\"caller\":{\"type\":\"program\",\"caller_id\":\"call_program\"},\"name\":\"fixture_tool\",\"arguments\":\"{}\"}]"
 
 httpSequenceSpec :: Spec
 httpSequenceSpec = describe "typed Responses HTTP sequences over loopback" $ do
@@ -369,10 +454,13 @@ pageFixture itemId more = encode $ object
    "has_more" .= more, "data" .= itemFixture itemId]
 
 responseFixture :: LBS.ByteString -> LBS.ByteString
-responseFixture status =
-  "{\"object\":\"response\",\"id\":\"resp/a? b\",\"status\":\"" <> status <> "\","
+responseFixture status = responseFixtureWithOutput "resp/a? b" status "[]"
+
+responseFixtureWithOutput :: LBS.ByteString -> LBS.ByteString -> LBS.ByteString -> LBS.ByteString
+responseFixtureWithOutput fixtureId status outputItems =
+  "{\"object\":\"response\",\"id\":\"" <> fixtureId <> "\",\"status\":\"" <> status <> "\","
   <> "\"access_programs\":null,\"created_at\":1,\"error\":null,\"incomplete_details\":null,"
-  <> "\"instructions\":null,\"output\":[],\"parallel_tool_calls\":true,\"model\":\"m\","
+  <> "\"instructions\":null,\"output\":" <> outputItems <> ",\"parallel_tool_calls\":true,\"model\":\"m\","
   <> "\"tools\":[],\"metadata\":{},\"tool_choice\":\"auto\",\"temperature\":1,\"top_p\":1}"
 
 finalPage :: LBS.ByteString
