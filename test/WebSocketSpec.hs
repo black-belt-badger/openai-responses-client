@@ -11,6 +11,7 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.List (isInfixOf)
+import Data.List.NonEmpty (NonEmpty((:|)))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Network.Connection as Transport
@@ -161,6 +162,18 @@ spec = describe "Responses WebSocket over loopback" $ do
               other -> fail ("Expected a beta output item, got: " ++ show other)
           other -> fail ("Expected a beta stream event, got: " ++ show other)) prefix
         expectProvenance items
+  steeringSpec "stable" withPeer
+    (\socket -> sendResponseEvent socket (R.ClientCreate (laneCommand "Tell me a story")))
+    (\socket rid ordered -> sendResponseEvent socket (stableSteer rid ordered))
+    (fmap (fmap stableSteeringEvent) . receiveResponseEvent)
+  steeringSpec "opt-in beta" withMultiAgentPeer
+    (\socket -> sendBetaResponseEvent socket (R.BetaClientCreate R.mkBetaResponsesClientEventResponseCreate
+      { R.betaResponsesClientEventResponseCreateStreamId = R.Present "lane.1"
+      , R.betaResponsesClientEventResponseCreateModel = R.Present "fixture-model"
+      , R.betaResponsesClientEventResponseCreateInput = R.Present (R.BetaResponsesWebSocketInputText "Tell me a story")
+      }))
+    (\socket rid ordered -> sendBetaResponseEvent socket (betaSteer rid ordered))
+    (fmap (fmap betaSteeringEvent) . receiveBetaResponseEvent)
   it "injects beta function outputs and receives created and failed acknowledgements" $
     withPeer betaInjectionPeer $ \socket -> do
       let inject rid = R.BetaClientInject (R.mkBetaResponseInjectEvent rid [R.BetaInjectFunctionCallOutput output])
@@ -261,6 +274,182 @@ spec = describe "Responses WebSocket over loopback" $ do
   where
     isInvalid (Left (InvalidSocketMessage _)) = True
     isInvalid _ = False
+
+data SteeringEvent
+  = SteerCreated Text
+  | SteerDelta Text
+  | SteerQueued R.ResponseSteerAcceptedEvent
+  | SteerPending R.ResponseSteerPendingEvent
+  | SteerFailed Value
+  | SteerIncomplete Text Bool Value
+  | SteerCompleted Text
+  | UnexpectedSteeringEvent Value
+  deriving (Eq, Show)
+
+stableSteeringEvent :: R.ResponsesServerEvent -> SteeringEvent
+stableSteeringEvent event = case event of
+  R.ServerSteerAccepted ack -> SteerQueued ack
+  R.ServerSteerPending ack -> SteerPending ack
+  R.ServerSteerFailed ack -> SteerFailed (toJSON ack)
+  R.ServerStream stream -> case R.socketPayload stream of
+    R.SocketCreated created -> SteerCreated (R.responseId (R.responseCreatedEventResponse created))
+    R.SocketOutputTextDelta delta -> SteerDelta (R.responseTextDeltaEventDelta delta)
+    R.SocketIncomplete incomplete ->
+      let response = R.responseIncompleteEventResponse incomplete
+          reason = R.responseIncompleteDetailsValueReason <$> R.responseIncompleteDetails response
+      in SteerIncomplete (R.responseId response)
+        (reason == Just (R.Present R.ResponseIncompleteDetailsValueReasonSteered))
+        (toJSON (R.responseOutput response))
+    R.SocketCompleted completed -> SteerCompleted (R.responseId (R.responseCompletedEventResponse completed))
+    _ -> unexpected
+  _ -> unexpected
+  where
+    unexpected = UnexpectedSteeringEvent (toJSON event)
+
+betaSteeringEvent :: R.BetaResponsesServerEvent -> SteeringEvent
+betaSteeringEvent event = case event of
+  R.BetaServerSteerAccepted ack -> SteerQueued ack
+  R.BetaServerSteerPending ack -> SteerPending ack
+  R.BetaServerSteerFailed ack -> SteerFailed (toJSON ack)
+  R.BetaServerStream stream -> case R.betaSocketPayload stream of
+    R.BetaSocketCreated created -> SteerCreated (R.betaResponseId (R.betaResponseCreatedEventResponse created))
+    R.BetaSocketOutputTextDelta delta -> SteerDelta (R.betaResponseTextDeltaEventDelta delta)
+    R.BetaSocketIncomplete incomplete ->
+      let response = R.betaResponseIncompleteEventResponse incomplete
+          reason = R.betaResponseIncompleteDetailsValueReason <$> R.betaResponseIncompleteDetails response
+      in SteerIncomplete (R.betaResponseId response)
+        (reason == Just (R.Present R.BetaResponseIncompleteDetailsValueReasonSteered))
+        (toJSON (R.betaResponseOutput response))
+    R.BetaSocketCompleted completed -> SteerCompleted (R.betaResponseId (R.betaResponseCompletedEventResponse completed))
+    _ -> unexpected
+  _ -> unexpected
+  where
+    unexpected = UnexpectedSteeringEvent (toJSON event)
+
+data SteeringInput = PlainSteer | OrderedSteer
+
+steerParts :: [R.InputTextContentParam]
+steerParts = map R.mkInputTextContentParam ["Keep the opening.", "Change the ending."]
+
+stableSteer :: Text -> SteeringInput -> R.ResponsesClientEvent
+stableSteer rid shape = R.ClientSteer (R.ResponseSteerEvent rid input)
+  where
+    input = case shape of
+      PlainSteer -> R.ResponseSteerInputText "Make it shorter."
+      OrderedSteer -> R.ResponseSteerInputResponseSteerInputItemList
+        (R.mkResponseSteerInputItem (R.UserMessageItemParamContentItems
+          (map R.UserMessageItemParamContentOption1ElementInputText steerParts)) :| [])
+
+betaSteer :: Text -> SteeringInput -> R.BetaResponsesClientEvent
+betaSteer rid shape = R.BetaClientSteer (R.BetaResponseSteerEvent rid input)
+  where
+    input = case shape of
+      PlainSteer -> R.BetaResponseSteerInputText "Make it shorter."
+      OrderedSteer -> R.BetaResponseSteerInputResponseSteerInputItemList
+        (R.mkBetaResponseSteerInputItem (R.BetaUserMessageItemParamContentItems
+          (map R.BetaUserMessageItemParamContentOption1ElementInputText steerParts)) :| [])
+
+steeringSpec
+  :: String
+  -> ((WS.Connection -> Expectation) -> (ResponsesSocket -> Expectation) -> Expectation)
+  -> (ResponsesSocket -> IO (Either SocketError ()))
+  -> (ResponsesSocket -> Text -> SteeringInput -> IO (Either SocketError ()))
+  -> (ResponsesSocket -> IO (Either SocketError SteeringEvent))
+  -> Spec
+steeringSpec profile runPeer create steer receive = describe (profile ++ " steering") $ do
+  forM_ [("completes", True), ("disconnects from", False)] $ \(label, completes) ->
+    it (label ++ " the automatic successor after a queued steer") $
+      runPeer (successorPeer completes) $ \socket -> do
+        original <- startSteering socket PlainSteer
+        let accepted = (R.mkResponseSteerAcceptedEvent 3
+              (R.mkResponseSteerAcceptedEventSteer "steer_1" original))
+              { R.responseSteerAcceptedEventStreamId = R.Present "lane.1" }
+        receive socket `shouldReturn` Right (SteerQueued accepted)
+        partial <- either fail pure (eitherDecode partialSteerOutput)
+        receive socket `shouldReturn` Right (SteerIncomplete original True partial)
+        successor <- expectCreated socket "resp_successor"
+        if completes
+          then receive socket `shouldReturn` Right (SteerCompleted successor)
+          else receive socket `shouldReturn` Left SocketInterrupted
+  it "preserves ordered user content, pending tool correlation and typed failure" $
+    runPeer pendingSteerPeer $ \socket -> do
+      original <- startSteering socket OrderedSteer
+      let required = R.ResponseSteerRequiredInputFunctionCallOutput
+            (R.ResponseSteerRequiredInputOption1 "call_C" "lookup")
+          pending = (R.mkResponseSteerPendingEvent 3
+            (R.mkResponseSteerPendingEventSteer "steer_1" original)
+            "waiting_for_required_input" (required :| []))
+            { R.responseSteerPendingEventStreamId = R.Present "lane.1" }
+      receive socket `shouldReturn` Right (SteerPending pending)
+      receive socket `shouldReturn` Right (SteerCompleted original)
+      rejected <- either fail pure (eitherDecode failedSteerWire)
+      receive socket `shouldReturn` Right (SteerFailed rejected)
+  where
+    expectCreated socket expected = do
+      event <- receive socket
+      case event of
+        Right (SteerCreated rid) -> do
+          rid `shouldBe` expected
+          pure rid
+        other -> fail ("expected a created response, got " ++ show other)
+    startSteering socket shape = do
+      create socket `shouldReturn` Right ()
+      original <- expectCreated socket "resp_original"
+      receive socket `shouldReturn` Right (SteerDelta "provisional")
+      steer socket original shape `shouldReturn` Right ()
+      pure original
+
+steerPeerStart :: WS.Connection -> LBS.ByteString -> Expectation
+steerPeerStart peer input = do
+  expectCommand peer "{\"type\":\"response.create\",\"stream_id\":\"lane.1\",\"model\":\"fixture-model\",\"input\":\"Tell me a story\"}"
+  WS.sendTextData peer (responseSnapshotWire "created" "1" "resp_original" "in_progress" "null" "[]")
+  WS.sendTextData peer (textDeltaWire "2")
+  expectCommand peer ("{\"type\":\"response.steer\",\"previous_response_id\":\"resp_original\",\"input\":" <> input <> "}")
+
+successorPeer :: Bool -> WS.Connection -> Expectation
+successorPeer completes peer = do
+  steerPeerStart peer "\"Make it shorter.\""
+  -- Acceptance acknowledges the queue entry. The original snapshot and the
+  -- successor arrive as separate events without another client command.
+  WS.sendTextData peer ("{\"type\":\"response.steer.accepted\",\"sequence_number\":3," <> steerCorrelation <> "}")
+  WS.sendTextData peer (responseSnapshotWire "incomplete" "4" "resp_original" "incomplete"
+    "{\"reason\":\"steered\"}" partialSteerOutput)
+  WS.sendTextData peer (responseSnapshotWire "created" "5" "resp_successor" "in_progress" "null" "[]")
+  -- Returning drops the TCP connection before completion in the control case.
+  if completes
+    then do
+      WS.sendTextData peer (terminalWire "6" "resp_successor" "[]")
+      expectClose peer
+    else pure ()
+
+pendingSteerPeer :: WS.Connection -> Expectation
+pendingSteerPeer peer = do
+  steerPeerStart peer orderedSteerWire
+  WS.sendTextData peer ("{\"type\":\"response.steer.pending\",\"sequence_number\":3," <> steerCorrelation
+    <> ",\"reason\":\"waiting_for_required_input\",\"required_input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_C\",\"name\":\"lookup\"}]}")
+  WS.sendTextData peer (terminalWire "4" "resp_original" functionOutput)
+  WS.sendTextData peer failedSteerWire
+  expectClose peer
+
+steerCorrelation, orderedSteerWire, failedSteerWire, partialSteerOutput :: LBS.ByteString
+steerCorrelation = "\"stream_id\":\"lane.1\",\"steer\":{\"id\":\"steer_1\",\"previous_response_id\":\"resp_original\"}"
+orderedSteerWire = "[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Keep the opening.\"},"
+  <> "{\"type\":\"input_text\",\"text\":\"Change the ending.\"}]}]"
+failedSteerWire = "{\"type\":\"response.steer.failed\",\"sequence_number\":5,\"stream_id\":\"lane.1\","
+  <> "\"steer\":{\"id\":\"steer_1\",\"previous_response_id\":\"resp_original\",\"input\":" <> orderedSteerWire <> "},"
+  <> "\"error\":{\"type\":\"invalid_request_error\",\"code\":\"response_already_completed\",\"message\":\"Original response completed\"}}"
+partialSteerOutput = "[{\"type\":\"message\",\"id\":\"item_text\",\"role\":\"assistant\",\"status\":\"incomplete\","
+  <> "\"content\":[{\"type\":\"output_text\",\"text\":\"provisional\",\"annotations\":[],\"logprobs\":[]}]}]"
+
+responseSnapshotWire
+  :: LBS.ByteString -> LBS.ByteString -> LBS.ByteString -> LBS.ByteString
+  -> LBS.ByteString -> LBS.ByteString -> LBS.ByteString
+responseSnapshotWire kind number rid status details output =
+  "{\"type\":\"response." <> kind <> "\",\"stream_id\":\"lane.1\",\"sequence_number\":" <> number
+  <> ",\"response\":{\"object\":\"response\",\"id\":\"" <> rid <> "\",\"status\":\"" <> status <> "\",\"created_at\":1,"
+  <> "\"access_programs\":null,\"metadata\":{},\"error\":null,\"incomplete_details\":" <> details
+  <> ",\"instructions\":null,\"temperature\":1,\"top_p\":1,\"tools\":[],\"tool_choice\":\"auto\","
+  <> "\"model\":\"fixture-model\",\"parallel_tool_calls\":false,\"output\":" <> output <> "}}"
 
 failedSnapshot :: Text -> IO Value
 failedSnapshot msg = do
@@ -435,15 +624,14 @@ correctedWire = "{\"type\":\"response.create\",\"model\":\"fixture-model\",\"str
 
 terminalWire :: LBS.ByteString -> LBS.ByteString -> LBS.ByteString -> LBS.ByteString
 terminalWire sequenceNumber rid output =
-  "{\"type\":\"response.completed\",\"stream_id\":\"lane.1\",\"sequence_number\":" <> sequenceNumber
-  <> ",\"response\":{\"object\":\"response\",\"id\":\"" <> rid <> "\",\"status\":\"completed\",\"created_at\":1,"
-  <> "\"access_programs\":null,\"metadata\":{},\"error\":null,\"incomplete_details\":null,\"instructions\":null,"
-  <> "\"temperature\":1,\"top_p\":1,\"tools\":[],\"tool_choice\":\"auto\",\"model\":\"fixture-model\","
-  <> "\"parallel_tool_calls\":false,\"output\":" <> output <> "}}"
+  responseSnapshotWire "completed" sequenceNumber rid "completed" "null" output
 
 functionOutput, errorWire, deltaWire :: LBS.ByteString
 functionOutput = "[{\"type\":\"function_call\",\"id\":\"item_B\",\"call_id\":\"call_C\",\"name\":\"lookup\",\"arguments\":\"{}\"}]"
 errorWire = "{\"type\":\"error\",\"status\":400,\"stream_id\":\"lane.1\",\"error\":{\"type\":\"invalid_request_error\","
   <> "\"code\":\"previous_response_not_found\",\"message\":\"Previous response not found.\"}}"
-deltaWire = "{\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"stream_id\":\"lane.1\","
+deltaWire = textDeltaWire "1"
+
+textDeltaWire :: LBS.ByteString -> LBS.ByteString
+textDeltaWire number = "{\"type\":\"response.output_text.delta\",\"sequence_number\":" <> number <> ",\"stream_id\":\"lane.1\","
   <> "\"item_id\":\"item_text\",\"output_index\":0,\"content_index\":0,\"delta\":\"provisional\",\"logprobs\":[]}"
