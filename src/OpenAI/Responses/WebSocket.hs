@@ -6,6 +6,7 @@
 module OpenAI.Responses.WebSocket
   ( ResponsesSocket, SocketError(..)
   , withResponsesWebSocket, withResponsesWebSocketUsing, withResponsesWebSocketOn
+  , withMultiAgentResponsesWebSocket, withMultiAgentResponsesWebSocketUsing
   , sendResponseEvent, receiveResponseEvent
   , sendBetaResponseEvent, receiveBetaResponseEvent
   ) where
@@ -37,11 +38,18 @@ data SocketError
 -- | Connect to the OpenAI Responses endpoint with certificate validation and
 -- SNI. The TLS transport is closed when the session action exits.
 withResponsesWebSocket :: ByteString -> (ResponsesSocket -> IO a) -> IO (Either SocketError a)
-withResponsesWebSocket = withResponsesWebSocketUsing connect
+withResponsesWebSocket = withResponsesWebSocketUsing connectResponses
+
+-- | Opt in to the Responses multi-agent beta on the fixed TLS endpoint.
+-- Use the beta event operations for the session's commands and events.
+withMultiAgentResponsesWebSocket :: ByteString -> (ResponsesSocket -> IO a) -> IO (Either SocketError a)
+withMultiAgentResponsesWebSocket = withMultiAgentResponsesWebSocketUsing connectResponses
+
+connectResponses :: IO Transport.Connection
+connectResponses = do
+  context <- Transport.initConnectionContext
+  Transport.connectTo context params
   where
-    connect = do
-      context <- Transport.initConnectionContext
-      Transport.connectTo context params
     params = Transport.ConnectionParams
       { Transport.connectionHostname = "api.openai.com"
       , Transport.connectionPort = 443
@@ -49,18 +57,30 @@ withResponsesWebSocket = withResponsesWebSocketUsing connect
       , Transport.connectionUseSocks = Nothing
       }
 
+data UpgradeMode = Stable | MultiAgent
+
 -- | Acquire a trusted transport for a managed session. The client sends the
 -- bearer key on this connection and owns its lifetime after acquisition.
 withResponsesWebSocketUsing :: IO Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
                             -> IO (Either SocketError a)
-withResponsesWebSocketUsing connect key action = mask $ \restore -> do
+withResponsesWebSocketUsing = withManagedWebSocket Stable
+
+-- | Opt in to the multi-agent beta over a caller-trusted transport. The
+-- client sends the bearer key on this connection and owns it after acquisition.
+withMultiAgentResponsesWebSocketUsing :: IO Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
+                                      -> IO (Either SocketError a)
+withMultiAgentResponsesWebSocketUsing = withManagedWebSocket MultiAgent
+
+withManagedWebSocket :: UpgradeMode -> IO Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
+                     -> IO (Either SocketError a)
+withManagedWebSocket mode connect key action = mask $ \restore -> do
   opened <- socketIO key connect
   case opened of
     Left err -> pure (Left err)
     Right connection -> do
       let close = Transport.connectionClose connection
       -- Keep the caller's exception primary if closing also fails.
-      result <- onException (restore (withResponsesWebSocketOn connection key action))
+      result <- onException (restore (withWebSocketOn mode connection key action))
                             (try close :: IO (Either SomeException ()))
       closed <- socketIO key close
       pure (result <* closed)
@@ -69,11 +89,15 @@ withResponsesWebSocketUsing connect key action = mask $ \restore -> do
 -- lifetime. The upgrade retains the Responses path, host and bearer header.
 withResponsesWebSocketOn :: Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
                          -> IO (Either SocketError a)
-withResponsesWebSocketOn connection key action = do
+withResponsesWebSocketOn = withWebSocketOn Stable
+
+withWebSocketOn :: UpgradeMode -> Transport.Connection -> ByteString -> (ResponsesSocket -> IO a)
+                -> IO (Either SocketError a)
+withWebSocketOn mode connection key action = do
   opened <- socketIO key $ do
     stream <- Wire.makeStream readChunk writeChunk
     WS.newClientConnection stream "api.openai.com" "/v1/responses" options
-      [("Authorization", "Bearer " <> key)]
+      (("Authorization", "Bearer " <> key) : betaHeaders)
   case opened of
     Left err -> pure (Left err)
     Right socket -> do
@@ -81,6 +105,9 @@ withResponsesWebSocketOn connection key action = do
       _ <- socketIO key (WS.sendClose socket ("" :: ByteString))
       pure (Right result)
   where
+    betaHeaders = case mode of
+      Stable -> []
+      MultiAgent -> [("OpenAI-Beta", "responses_multi_agent=v1")]
     readChunk = do
       bytes <- Transport.connectionGetChunk connection
       pure (if BS.null bytes then Nothing else Just bytes)

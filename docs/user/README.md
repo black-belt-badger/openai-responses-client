@@ -84,7 +84,13 @@ open a TLS session at `wss://api.openai.com/v1/responses`. Send an
 `R.terminal (R.asStreamEvent (R.socketPayload event))` to distinguish a
 terminal result from a provisional event.
 
-For beta sessions, use the same connection and bearer-authenticated upgrade.
+To opt in to multi-agent mode, use `withMultiAgentResponsesWebSocket`.
+It adds `OpenAI-Beta: responses_multi_agent=v1` to the upgrade on the same
+TLS origin and path. Use `withMultiAgentResponsesWebSocketUsing` to acquire
+a caller-trusted transport for the same managed session. The client sends
+the bearer key on that transport and closes it when the session exits.
+The beta event operations can also be used on sessions opened with the
+existing helpers.
 Send `R.BetaClientInject` with `sendBetaResponseEvent`, supplying the response
 ID and tool results with their original call IDs. Read each acknowledgement
 with `receiveBetaResponseEvent`. Handle `R.BetaServerInjectCreated` and
