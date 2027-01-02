@@ -53,3 +53,7 @@ reject completion windows of `2h` and `8h` locally. Offline loopback checks
 cover default and explicit `soonest` background streams and explicit resume
 from a caller-owned checkpoint, including expiry, interruption, callback
 exceptions and cancellation.
+
+Pending delivery for Client #52, callers can opt in to the multi-agent
+WebSocket upgrade on the fixed TLS origin or a caller-trusted managed
+transport. Loopback checks verify the header and typed beta events.

@@ -72,19 +72,21 @@ spec = describe "Responses WebSocket over loopback" $ do
     withPeer closePeer $ \socket -> do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket `shouldReturn` Left (SocketClosed 1000 "finished")
-  forM_ [("stable", fmap (fmap toJSON) . receiveResponseEvent),
-         ("beta", fmap (fmap toJSON) . receiveBetaResponseEvent)] $ \(label, receive) ->
+  forM_ [("stable", withPeer, fmap (fmap toJSON) . receiveResponseEvent),
+         ("beta", withPeer, fmap (fmap toJSON) . receiveBetaResponseEvent),
+         ("multi-agent", withMultiAgentPeer, fmap (fmap toJSON) . receiveBetaResponseEvent)] $ \(label, runPeer, receive) ->
     forM_ [("safe reason", "policy violation", "policy violation"),
            ("reflected bearer", "denied Bearer fixture-key here", "")] $ \(scenario, reason, expected) ->
       it (label ++ " preserves provisional output and the close code with a " ++ scenario) $ do
         let peer socket = WS.sendTextData socket deltaWire >> WS.sendCloseCode socket 1008 (reason :: LBS.ByteString)
-        withPeer peer $ \socket -> do
+        runPeer peer $ \socket -> do
           event <- receive socket
           expectedDelta <- either fail pure (eitherDecode deltaWire)
           event `shouldBe` Right expectedDelta
           receive socket `shouldReturn` Left (SocketClosed 1008 expected)
-  forM_ [("stable", fmap (fmap toJSON) . receiveResponseEvent),
-         ("beta", fmap (fmap toJSON) . receiveBetaResponseEvent)] $ \(label, receive) ->
+  forM_ [("stable", withPeer, fmap (fmap toJSON) . receiveResponseEvent),
+         ("beta", withPeer, fmap (fmap toJSON) . receiveBetaResponseEvent),
+         ("multi-agent", withMultiAgentPeer, fmap (fmap toJSON) . receiveBetaResponseEvent)] $ \(label, runPeer, receive) ->
     forM_ [("safe", "try again", "try again"), ("reflected", "Bearer fixture-key", "")] $
       \(scenario, wireMessage, expectedMessage) ->
         it (label ++ " keeps the delta, lane, status and request ID on a " ++ scenario ++ " protocol error") $ do
@@ -97,7 +99,7 @@ spec = describe "Responses WebSocket over loopback" $ do
                     , "headers" .= object ["x-request-id" .= ("req_safe" :: Text), "x-detail" .= msg]
                     , "extra" .= [msg, "safe"] ] ]
               peer socket = WS.sendTextData socket deltaWire >> WS.sendTextData socket (encode (diagnostic wireMessage))
-          withPeer peer $ \socket -> do
+          runPeer peer $ \socket -> do
             expectedDelta <- either fail pure (eitherDecode deltaWire)
             receive socket `shouldReturn` Right expectedDelta
             receive socket `shouldReturn` Right (diagnostic expectedMessage)
@@ -120,35 +122,45 @@ spec = describe "Responses WebSocket over loopback" $ do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket >>= (`shouldSatisfy` isInvalid)
       receiveResponseEvent socket `shouldReturn` Left (InvalidSocketMessage "Expected a WebSocket text message")
-  it "retains typed beta provenance on one lane after a malformed item and abrupt EOF" $ do
-    let command = R.BetaClientCreate R.mkBetaResponsesClientEventResponseCreate
-          { R.betaResponsesClientEventResponseCreateStreamId = R.Present "lane.1"
-          , R.betaResponsesClientEventResponseCreateModel = R.Present "fixture-model"
-          , R.betaResponsesClientEventResponseCreateInput = R.Present (R.BetaResponsesWebSocketInputText "hello")
-          }
-        envelope = ",\"stream_id\":\"lane.1\""
-        peer socket = do
-          expectCommand socket
-            "{\"type\":\"response.create\",\"stream_id\":\"lane.1\",\"model\":\"fixture-model\",\"input\":\"hello\"}"
-          mapM_ (WS.sendTextData socket) (provenanceEvents envelope)
-          WS.sendTextData socket (provenanceEvent envelope "4" "3" (spawnItem "42"))
-          -- Returning drops the connection without a Close frame.
-    withPeer peer $ \socket -> do
-      sendBetaResponseEvent socket command `shouldReturn` Right ()
-      prefix <- replicateM 3 (receiveBetaResponseEvent socket)
-      rejected <- receiveBetaResponseEvent socket
-      case rejected of
-        Left (InvalidSocketMessage diagnostic) -> diagnostic `shouldSatisfy` isInfixOf "call_id"
-        other -> expectationFailure ("Expected a call_id decoding error, got: " ++ show other)
-      receiveBetaResponseEvent socket `shouldReturn` Left SocketInterrupted
-      items <- mapM (\event -> case event of
-        Right (R.BetaServerStream stream) -> do
-          R.betaSocketStreamId stream `shouldBe` R.Present "lane.1"
-          case R.betaSocketPayload stream of
-            R.BetaSocketOutputItemDone item -> pure item
-            other -> fail ("Expected a beta output item, got: " ++ show other)
-        other -> fail ("Expected a beta stream event, got: " ++ show other)) prefix
-      expectProvenance items
+  forM_ [("stable upgrade", withPeer), ("multi-agent upgrade", withMultiAgentPeer)] $ \(label, runPeer) ->
+    it (label ++ " retains typed beta provenance on one lane after a malformed item and abrupt EOF") $ do
+      let command = R.BetaClientCreate R.mkBetaResponsesClientEventResponseCreate
+            { R.betaResponsesClientEventResponseCreateStreamId = R.Present "lane.1"
+            , R.betaResponsesClientEventResponseCreateModel = R.Present "fixture-model"
+            , R.betaResponsesClientEventResponseCreateInput = R.Present (R.BetaResponsesWebSocketInputText "hello")
+            }
+          envelope = ",\"stream_id\":\"lane.1\""
+          peer socket = do
+            expectCommand socket
+              "{\"type\":\"response.create\",\"stream_id\":\"lane.1\",\"model\":\"fixture-model\",\"input\":\"hello\"}"
+            WS.sendTextData socket deltaWire
+            mapM_ (WS.sendTextData socket) (provenanceEvents envelope)
+            WS.sendTextData socket (provenanceEvent envelope "4" "3" (spawnItem "42"))
+            -- Returning drops the connection without a Close frame.
+      runPeer peer $ \socket -> do
+        sendBetaResponseEvent socket command `shouldReturn` Right ()
+        delta <- receiveBetaResponseEvent socket
+        case delta of
+          Right (R.BetaServerStream stream) -> do
+            R.betaSocketStreamId stream `shouldBe` R.Present "lane.1"
+            case R.betaSocketPayload stream of
+              R.BetaSocketOutputTextDelta event -> R.betaResponseTextDeltaEventDelta event `shouldBe` "provisional"
+              other -> fail ("Expected a beta text delta, got: " ++ show other)
+          other -> fail ("Expected a beta stream event, got: " ++ show other)
+        prefix <- replicateM 3 (receiveBetaResponseEvent socket)
+        rejected <- receiveBetaResponseEvent socket
+        case rejected of
+          Left (InvalidSocketMessage diagnostic) -> diagnostic `shouldSatisfy` isInfixOf "call_id"
+          other -> expectationFailure ("Expected a call_id decoding error, got: " ++ show other)
+        receiveBetaResponseEvent socket `shouldReturn` Left SocketInterrupted
+        items <- mapM (\event -> case event of
+          Right (R.BetaServerStream stream) -> do
+            R.betaSocketStreamId stream `shouldBe` R.Present "lane.1"
+            case R.betaSocketPayload stream of
+              R.BetaSocketOutputItemDone item -> pure item
+              other -> fail ("Expected a beta output item, got: " ++ show other)
+          other -> fail ("Expected a beta stream event, got: " ++ show other)) prefix
+        expectProvenance items
   it "injects beta function outputs and receives created and failed acknowledgements" $
     withPeer betaInjectionPeer $ \socket -> do
       let inject rid = R.BetaClientInject (R.mkBetaResponseInjectEvent rid [R.BetaInjectFunctionCallOutput output])
@@ -359,19 +371,26 @@ withPeer :: (WS.Connection -> IO ()) -> (ResponsesSocket -> IO ()) -> Expectatio
 withPeer server client = withManagedPeer server $ \connect ->
   withResponsesWebSocketUsing connect "fixture-key" client `shouldReturn` Right ()
 
+withMultiAgentPeer :: (WS.Connection -> IO ()) -> (ResponsesSocket -> IO ()) -> Expectation
+withMultiAgentPeer server client =
+  withUpgradePeer ["responses_multi_agent=v1"] server $ \connect ->
+    withMultiAgentResponsesWebSocketUsing connect "fixture-key" client `shouldReturn` Right ()
+
 disconnected :: WS.Connection -> Expectation
 disconnected socket =
   shouldThrow (WS.receiveData socket :: IO LBS.ByteString) (== WS.ConnectionClosed)
 
 withManagedPeer :: (WS.Connection -> IO ()) -> (IO Transport.Connection -> Expectation) -> Expectation
-withManagedPeer server = withListener $ \sock -> do
+withManagedPeer = withUpgradePeer []
+
+withUpgradePeer :: [BS.ByteString] -> (WS.Connection -> IO ()) -> (IO Transport.Connection -> Expectation) -> Expectation
+withUpgradePeer betaHeaders server = withListener $ \sock -> do
   pending <- WS.makePendingConnection sock WS.defaultConnectionOptions
   let request = WS.pendingRequest pending
   WS.requestPath request `shouldBe` "/v1/responses"
   lookup "Host" (WS.requestHeaders request) `shouldBe` Just "api.openai.com"
   lookup "Authorization" (WS.requestHeaders request) `shouldBe` Just "Bearer fixture-key"
-  -- Both typed WebSocket paths use the same public upgrade.
-  lookup "OpenAI-Beta" (WS.requestHeaders request) `shouldBe` Nothing
+  [value | (name, value) <- WS.requestHeaders request, name == "OpenAI-Beta"] `shouldBe` betaHeaders
   WS.acceptRequest pending >>= server
 
 connectLocal :: TCP.PortNumber -> IO Transport.Connection
