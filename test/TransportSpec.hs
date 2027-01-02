@@ -5,7 +5,7 @@ import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException(ThreadKilled), Exception(..), asyncExceptionFromException,
                           asyncExceptionToException, bracket, throwIO, throwTo)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, void, when)
 import Data.Aeson (FromJSON, decode, encode, object, ToJSON, toJSON, (.=), Value(String, Object))
 import qualified Data.Aeson.KeyMap as KM
 import Data.ByteString (ByteString)
@@ -26,7 +26,8 @@ import qualified OpenAI.Responses as R
 import OpenAI.Responses.API
 import OpenAI.Responses.Client
 import OpenAI.Responses.Stream (StreamError(Interrupted, ServiceEvent), StreamEvent(FunctionCallArgumentsDelta, OtherEvent, TextDelta))
-import SseFixture (frame, snapshot, terminalFrameBytes)
+import SseFixture (frame, snapshot, terminalFrameBytes, spawnItem, spawnOutputItem,
+                   childMessageItem, childToolItem, provenanceEvents, expectProvenance)
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -35,6 +36,7 @@ spec = do
   legacySpec
   httpMatrixSpec
   betaMultiAgentHttpSpec
+  betaMultiAgentSseSpec
   httpSequenceSpec
   sseContinuationSpec
   typedBackgroundWindowSpec
@@ -335,21 +337,58 @@ betaMultiAgentHttpSpec = describe "typed beta multi-agent HTTP create over loopb
         [("beta", Just "true")] header "{\"input\":\"hi\",\"model\":\"m\"}" status200
     spawnCallId = "\"call_spawn\""
 
--- The beta Create reference specifies the item envelopes. The action arguments
--- and output text are synthetic, and the loopback peer only replays them.
 multiAgentResponse :: LBS.ByteString -> LBS.ByteString
 multiAgentResponse spawnCallId =
   responseFixtureWithOutput "resp_multi" "completed" $
-  "["
-  <> "{\"type\":\"multi_agent_call\",\"id\":\"mac_spawn\",\"action\":\"spawn_agent\","
-  <> "\"arguments\":\"{}\",\"call_id\":" <> spawnCallId <> "},"
-  <> "{\"type\":\"multi_agent_call_output\",\"id\":\"maco_spawn\",\"action\":\"spawn_agent\","
-  <> "\"call_id\":\"call_spawn\",\"output\":[{\"type\":\"output_text\",\"text\":\"child_1\","
-  <> "\"annotations\":[],\"logprobs\":[]}]},"
-  <> "{\"type\":\"agent_message\",\"id\":\"msg_child\",\"agent\":{\"agent_name\":\"child_1\"},"
-  <> "\"author\":\"child_1\",\"recipient\":\"parent\",\"content\":[{\"type\":\"text\",\"text\":\"Ready\"}]},"
-  <> "{\"type\":\"function_call\",\"agent\":{\"agent_name\":\"child_1\"},\"call_id\":\"call_child\","
-  <> "\"caller\":{\"type\":\"program\",\"caller_id\":\"call_program\"},\"name\":\"fixture_tool\",\"arguments\":\"{}\"}]"
+    "[" <> LBS.fromStrict (BS.intercalate "," [spawnItem (LBS.toStrict spawnCallId),
+      spawnOutputItem, childMessageItem, childToolItem]) <> "]"
+
+betaMultiAgentSseSpec :: Spec
+betaMultiAgentSseSpec = describe "streamBetaResponse multi-agent provenance over loopback" $
+  it "opts in and delivers ordered typed items before a completed response" $ do
+    requests <- newIORef (0 :: Int)
+    observed <- newIORef []
+    prefixSeen <- newEmptyMVar
+    let app req respond = do
+          modifyIORef' requests (+ 1)
+          body <- Wai.strictRequestBody req
+          let headers = Wai.requestHeaders req
+              valid = and
+                [ Wai.requestMethod req == methodPost
+                , Wai.rawPathInfo req == "/v1/responses"
+                , Wai.queryString req == [("beta", Just "true")]
+                , lookup "OpenAI-Beta" headers == Just "responses_multi_agent=v1"
+                , lookup hAccept headers == Just "text/event-stream"
+                , lookup hContentType headers == Just "application/json"
+                , lookup hAuthorization headers == Just "Bearer fixture-key"
+                , decode body == Just (object
+                    ["model" .= String "fixture-model", "input" .= String "hello", "stream" .= True])
+                ]
+          respond $ if valid
+            then replay
+            else unexpectedStreamRequest
+        replay = Wai.responseStream status200 [(hContentType, "text/event-stream")] $ \write flush -> do
+          write (byteString (foldMap frame (provenanceEvents "")))
+          flush
+          await "beta provenance callback before completion" prefixSeen
+          write (byteString (frame terminal))
+        outputItems = BS.intercalate "," [spawnItem "\"call_spawn\"", spawnOutputItem, childToolItem]
+        snapshotBody = responseFixtureWithOutput "resp_multi" "completed" (LBS.fromStrict ("[" <> outputItems <> "]"))
+        terminal = "{\"type\":\"response.completed\",\"sequence_number\":4,\"response\":" <> LBS.toStrict snapshotBody <> "}"
+    result <- withLoopbackClient app $ \client ->
+      streamBetaResponse client R.MultiAgentV1 typedBetaCreate $ \event -> do
+        modifyIORef' observed (event :)
+        when (R.betaEventSequence event == Just 3) (void (tryPutMVar prefixSeen ()))
+    events <- reverse <$> readIORef observed
+    case (events, result) of
+      ([R.BetaStreamOutputItemDone spawn, R.BetaStreamOutputItemDone outputEvent,
+        R.BetaStreamOutputItemDone tool], Right (R.Finished response)) -> do
+          let items = [spawn, outputEvent, tool]
+          expectProvenance items
+          R.betaResponseId response `shouldBe` "resp_multi"
+          R.betaResponseOutput response `shouldBe` map R.betaResponseOutputItemDoneEventItem items
+      other -> expectationFailure ("Unexpected beta SSE replay: " ++ show other)
+    readIORef requests `shouldReturn` 1
 
 httpSequenceSpec :: Spec
 httpSequenceSpec = describe "typed Responses HTTP sequences over loopback" $ do

@@ -5,11 +5,12 @@ module WebSocketSpec (spec) where
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException, throwIO, try)
-import Control.Monad (forM_)
+import Control.Monad (forM_, replicateM)
 import Data.Aeson (Value(Object), eitherDecode, encode, object, (.=), toJSON)
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
+import Data.List (isInfixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Network.Connection as Transport
@@ -17,7 +18,7 @@ import qualified Network.Socket as TCP
 import qualified Network.WebSockets as WS
 import qualified OpenAI.Responses as R
 import OpenAI.Responses.WebSocket
-import SseFixture (snapshot)
+import SseFixture (snapshot, spawnItem, provenanceEvents, provenanceEvent, expectProvenance)
 import System.IO.Error (eofErrorType, mkIOError)
 import qualified Network.Socket.ByteString as Net
 import System.Timeout (timeout)
@@ -119,6 +120,35 @@ spec = describe "Responses WebSocket over loopback" $ do
       sendResponseEvent socket firstCommand `shouldReturn` Right ()
       receiveResponseEvent socket >>= (`shouldSatisfy` isInvalid)
       receiveResponseEvent socket `shouldReturn` Left (InvalidSocketMessage "Expected a WebSocket text message")
+  it "retains typed beta provenance on one lane after a malformed item and abrupt EOF" $ do
+    let command = R.BetaClientCreate R.mkBetaResponsesClientEventResponseCreate
+          { R.betaResponsesClientEventResponseCreateStreamId = R.Present "lane.1"
+          , R.betaResponsesClientEventResponseCreateModel = R.Present "fixture-model"
+          , R.betaResponsesClientEventResponseCreateInput = R.Present (R.BetaResponsesWebSocketInputText "hello")
+          }
+        envelope = ",\"stream_id\":\"lane.1\""
+        peer socket = do
+          expectCommand socket
+            "{\"type\":\"response.create\",\"stream_id\":\"lane.1\",\"model\":\"fixture-model\",\"input\":\"hello\"}"
+          mapM_ (WS.sendTextData socket) (provenanceEvents envelope)
+          WS.sendTextData socket (provenanceEvent envelope "4" "3" (spawnItem "42"))
+          -- Returning drops the connection without a Close frame.
+    withPeer peer $ \socket -> do
+      sendBetaResponseEvent socket command `shouldReturn` Right ()
+      prefix <- replicateM 3 (receiveBetaResponseEvent socket)
+      rejected <- receiveBetaResponseEvent socket
+      case rejected of
+        Left (InvalidSocketMessage diagnostic) -> diagnostic `shouldSatisfy` isInfixOf "call_id"
+        other -> expectationFailure ("Expected a call_id decoding error, got: " ++ show other)
+      receiveBetaResponseEvent socket `shouldReturn` Left SocketInterrupted
+      items <- mapM (\event -> case event of
+        Right (R.BetaServerStream stream) -> do
+          R.betaSocketStreamId stream `shouldBe` R.Present "lane.1"
+          case R.betaSocketPayload stream of
+            R.BetaSocketOutputItemDone item -> pure item
+            other -> fail ("Expected a beta output item, got: " ++ show other)
+        other -> fail ("Expected a beta stream event, got: " ++ show other)) prefix
+      expectProvenance items
   it "injects beta function outputs and receives created and failed acknowledgements" $
     withPeer betaInjectionPeer $ \socket -> do
       let inject rid = R.BetaClientInject (R.mkBetaResponseInjectEvent rid [R.BetaInjectFunctionCallOutput output])
@@ -340,6 +370,8 @@ withManagedPeer server = withListener $ \sock -> do
   WS.requestPath request `shouldBe` "/v1/responses"
   lookup "Host" (WS.requestHeaders request) `shouldBe` Just "api.openai.com"
   lookup "Authorization" (WS.requestHeaders request) `shouldBe` Just "Bearer fixture-key"
+  -- Both typed WebSocket paths use the same public upgrade.
+  lookup "OpenAI-Beta" (WS.requestHeaders request) `shouldBe` Nothing
   WS.acceptRequest pending >>= server
 
 connectLocal :: TCP.PortNumber -> IO Transport.Connection
